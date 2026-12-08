@@ -1,0 +1,255 @@
+// Table columns and cells for `kubectl get`, following
+// kubernetes/pkg/printers/internalversion/printers.go (v1.34):
+// podColumnDefinitions/printPod, deploymentColumnDefinitions/printDeployment,
+// replicaSetColumnDefinitions/printReplicaSet, serviceColumnDefinitions/
+// printService (+ getServiceExternalIP, makePortString), namespace, node,
+// event (printEvent), configMap and secret printers.
+
+import { since } from "./duration.js";
+import { formatLabels, formatLabelSelector } from "./selectors.js";
+
+const rv = (o) => Number(o.metadata?.resourceVersion ?? 0);
+const ts = (v) => (v instanceof Date ? v.getTime() : v ? Date.parse(v) : NaN);
+
+export const COLUMNS = {
+  Pod: {
+    base: ["NAME", "READY", "STATUS", "RESTARTS", "AGE"],
+    wide: ["IP", "NODE", "NOMINATED NODE", "READINESS GATES"],
+  },
+  Deployment: {
+    base: ["NAME", "READY", "UP-TO-DATE", "AVAILABLE", "AGE"],
+    wide: ["CONTAINERS", "IMAGES", "SELECTOR"],
+  },
+  ReplicaSet: {
+    base: ["NAME", "DESIRED", "CURRENT", "READY", "AGE"],
+    wide: ["CONTAINERS", "IMAGES", "SELECTOR"],
+  },
+  Service: {
+    base: ["NAME", "TYPE", "CLUSTER-IP", "EXTERNAL-IP", "PORT(S)", "AGE"],
+    wide: ["SELECTOR"],
+  },
+  Namespace: { base: ["NAME", "STATUS", "AGE"], wide: [] },
+  Node: {
+    base: ["NAME", "STATUS", "ROLES", "AGE", "VERSION"],
+    wide: ["INTERNAL-IP", "EXTERNAL-IP", "OS-IMAGE", "KERNEL-VERSION", "CONTAINER-RUNTIME"],
+  },
+  Event: {
+    base: ["LAST SEEN", "TYPE", "REASON", "OBJECT", "MESSAGE"],
+    wideAll: ["LAST SEEN", "TYPE", "REASON", "OBJECT", "SUBOBJECT", "SOURCE", "MESSAGE", "FIRST SEEN", "COUNT", "NAME"],
+  },
+  ConfigMap: { base: ["NAME", "DATA", "AGE"], wide: [] },
+  Secret: { base: ["NAME", "TYPE", "DATA", "AGE"], wide: [] },
+};
+
+export function headers(kind, wide) {
+  const c = COLUMNS[kind];
+  if (kind === "Event" && wide) return c.wideAll;
+  return wide ? [...c.base, ...c.wide] : c.base;
+}
+
+// The STATUS column of a pod (printPod).
+export function podStatusReason(pod) {
+  const status = pod.status ?? {};
+  let reason = status.phase ?? "";
+  if (status.reason) reason = status.reason;
+  for (const c of status.conditions ?? []) {
+    if (c.type === "PodScheduled" && c.reason === "SchedulingGated") reason = "SchedulingGated";
+  }
+  let hasRunning = false;
+  const statuses = status.containerStatuses ?? [];
+  for (let i = statuses.length - 1; i >= 0; i--) {
+    const cs = statuses[i];
+    const st = cs.state ?? {};
+    if (st.waiting && st.waiting.reason) reason = st.waiting.reason;
+    else if (st.terminated && st.terminated.reason) reason = st.terminated.reason;
+    else if (st.terminated) {
+      reason = st.terminated.signal ? `Signal:${st.terminated.signal}` : `ExitCode:${st.terminated.exitCode ?? 0}`;
+    } else if (cs.ready && st.running) hasRunning = true;
+  }
+  if (reason === "Completed" && hasRunning) {
+    const ready = (status.conditions ?? []).some((c) => c.type === "Ready" && c.status === "True");
+    reason = ready ? "Running" : "NotReady";
+  }
+  const phase = status.phase;
+  if (pod.metadata?.deletionTimestamp && status.reason === "NodeLost") reason = "Unknown";
+  else if (pod.metadata?.deletionTimestamp && phase !== "Succeeded" && phase !== "Failed") reason = "Terminating";
+  return reason;
+}
+
+function podRow(pod, wide, now) {
+  const status = pod.status ?? {};
+  const total = (pod.spec?.containers ?? []).length;
+  let ready = 0;
+  let restarts = 0;
+  let lastRestart = NaN;
+  for (const cs of status.containerStatuses ?? []) {
+    restarts += cs.restartCount ?? 0;
+    const fin = ts(cs.lastState?.terminated?.finishedAt);
+    if (Number.isFinite(fin) && !(lastRestart >= fin)) lastRestart = fin;
+    const st = cs.state ?? {};
+    if (!(st.waiting && st.waiting.reason) && !st.terminated && cs.ready && st.running) ready++;
+  }
+  const reason = podStatusReason(pod);
+  let restartsStr = String(restarts);
+  if (restarts !== 0 && Number.isFinite(lastRestart)) restartsStr = `${restarts} (${since(lastRestart, now)} ago)`;
+  const row = [pod.metadata.name, `${ready}/${total}`, reason, restartsStr, since(pod.metadata.creationTimestamp, now)];
+  if (wide) {
+    const ip = status.podIPs?.[0]?.ip || status.podIP || "<none>";
+    const gates = pod.spec?.readinessGates ?? [];
+    let gatesStr = "<none>";
+    if (gates.length > 0) {
+      const t = gates.filter((g) => (status.conditions ?? []).some((c) => c.type === g.conditionType && c.status === "True")).length;
+      gatesStr = `${t}/${gates.length}`;
+    }
+    row.push(ip, pod.spec?.nodeName || "<none>", status.nominatedNodeName || "<none>", gatesStr);
+  }
+  return row;
+}
+
+function containerCells(containers = []) {
+  return [containers.map((c) => c.name).join(","), containers.map((c) => c.image).join(",")];
+}
+
+function deploymentRow(d, wide, now) {
+  const replicas = d.spec?.replicas ?? 1;
+  const s = d.status ?? {};
+  const row = [d.metadata.name, `${s.readyReplicas ?? 0}/${replicas}`, String(s.updatedReplicas ?? 0), String(s.availableReplicas ?? 0), since(d.metadata.creationTimestamp, now)];
+  if (wide) {
+    const sel = formatLabelSelector(d.spec?.selector);
+    row.push(...containerCells(d.spec?.template?.spec?.containers), sel === "<none>" ? "" : sel);
+  }
+  return row;
+}
+
+function replicaSetRow(rs, wide, now) {
+  const s = rs.status ?? {};
+  const row = [rs.metadata.name, String(rs.spec?.replicas ?? 1), String(s.replicas ?? 0), String(s.readyReplicas ?? 0), since(rs.metadata.creationTimestamp, now)];
+  if (wide) row.push(...containerCells(rs.spec?.template?.spec?.containers), formatLabelSelector(rs.spec?.selector));
+  return row;
+}
+
+export function makePortString(ports = []) {
+  return ports
+    .map((p) => {
+      const proto = p.protocol ?? "TCP";
+      return p.nodePort > 0 ? `${p.port}:${p.nodePort}/${proto}` : `${p.port}/${proto}`;
+    })
+    .join(",");
+}
+
+function externalIP(svc) {
+  const type = svc.spec?.type ?? "ClusterIP";
+  const ext = svc.spec?.externalIPs ?? [];
+  if (type === "ClusterIP" || type === "NodePort") return ext.length ? ext.join(",") : "<none>";
+  if (type === "LoadBalancer") {
+    const lb = (svc.status?.loadBalancer?.ingress ?? []).map((i) => i.ip || i.hostname).filter(Boolean);
+    const all = [...lb, ...ext];
+    return all.length ? all.join(",") : "<pending>";
+  }
+  if (type === "ExternalName") return svc.spec?.externalName ?? "";
+  return "<unknown>";
+}
+
+function serviceRow(svc, wide, now) {
+  const ip = svc.spec?.clusterIPs?.[0] ?? svc.spec?.clusterIP ?? "<none>";
+  const ports = makePortString(svc.spec?.ports) || "<none>";
+  const row = [svc.metadata.name, svc.spec?.type ?? "ClusterIP", ip || "<none>", externalIP(svc), ports, since(svc.metadata.creationTimestamp, now)];
+  if (wide) row.push(formatLabels(svc.spec?.selector));
+  return row;
+}
+
+function nodeRoles(node) {
+  const roles = new Set();
+  for (const [k, v] of Object.entries(node.metadata?.labels ?? {})) {
+    if (k.startsWith("node-role.kubernetes.io/")) {
+      const r = k.slice("node-role.kubernetes.io/".length);
+      if (r) roles.add(r);
+    } else if (k === "kubernetes.io/role" && v) roles.add(v);
+  }
+  return [...roles].sort().join(",") || "<none>";
+}
+
+function nodeRow(node, wide, now) {
+  const ready = (node.status?.conditions ?? []).find((c) => c.type === "Ready");
+  const status = [];
+  if (ready) status.push(ready.status === "True" ? "Ready" : "NotReady");
+  if (status.length === 0) status.push("Unknown");
+  if (node.spec?.unschedulable) status.push("SchedulingDisabled");
+  const info = node.status?.nodeInfo ?? {};
+  const row = [node.metadata.name, status.join(","), nodeRoles(node), since(node.metadata.creationTimestamp, now), info.kubeletVersion ?? ""];
+  if (wide) {
+    const addr = (type) => (node.status?.addresses ?? []).find((a) => a.type === type)?.address ?? "<none>";
+    row.push(addr("InternalIP"), addr("ExternalIP"), info.osImage || "<unknown>", info.kernelVersion || "<unknown>", info.containerRuntimeVersion || "<unknown>");
+  }
+  return row;
+}
+
+function eventSource(e) {
+  const component = e.source?.component || e.reportingComponent || e.reportingController || "";
+  const host = e.source?.host || e.reportingInstance || "";
+  return host ? `${component}, ${host}` : component;
+}
+
+function eventRow(e, wide, now) {
+  const first = e.firstTimestamp ? since(e.firstTimestamp, now) : since(e.eventTime, now);
+  const last = e.lastTimestamp ? since(e.lastTimestamp, now) : first;
+  const io = e.involvedObject ?? {};
+  const target = io.name ? `${String(io.kind ?? "").toLowerCase()}/${io.name}` : String(io.kind ?? "").toLowerCase();
+  const msg = String(e.message ?? "").trim();
+  if (wide) {
+    return [last, e.type ?? "", e.reason ?? "", target, io.fieldPath ?? "", eventSource(e), msg, first, String(e.count || 1), e.metadata?.name ?? ""];
+  }
+  return [last, e.type ?? "", e.reason ?? "", target, msg];
+}
+
+export function rowFor(obj, wide, now) {
+  switch (obj.kind) {
+    case "Pod":
+      return podRow(obj, wide, now);
+    case "Deployment":
+      return deploymentRow(obj, wide, now);
+    case "ReplicaSet":
+      return replicaSetRow(obj, wide, now);
+    case "Service":
+      return serviceRow(obj, wide, now);
+    case "Namespace":
+      return [obj.metadata.name, obj.status?.phase ?? "", since(obj.metadata.creationTimestamp, now)];
+    case "Node":
+      return nodeRow(obj, wide, now);
+    case "Event":
+      return eventRow(obj, wide, now);
+    case "ConfigMap":
+      return [obj.metadata.name, String(Object.keys(obj.data ?? {}).length + Object.keys(obj.binaryData ?? {}).length), since(obj.metadata.creationTimestamp, now)];
+    case "Secret":
+      return [obj.metadata.name, obj.type ?? "Opaque", String(Object.keys(obj.data ?? {}).length), since(obj.metadata.creationTimestamp, now)];
+    default:
+      return [obj.metadata?.name ?? ""];
+  }
+}
+
+// Webernetes records every occurrence as its own Event (count 1). A real API
+// server's EventCorrelator folds identical events into one with a count and
+// first/last timestamps; we do the same before printing.
+export function aggregateEvents(events) {
+  const groups = new Map();
+  for (const e of events) {
+    const io = e.involvedObject ?? {};
+    const key = [io.kind, io.namespace, io.name, io.uid, io.fieldPath, e.type, e.reason, e.message, e.source?.component, e.source?.host].join("\u0000");
+    const first = ts(e.firstTimestamp ?? e.eventTime);
+    const last = ts(e.lastTimestamp ?? e.firstTimestamp ?? e.eventTime);
+    const g = groups.get(key);
+    if (!g) {
+      groups.set(key, { ...e, count: e.count || 1, _first: first, _last: last });
+      continue;
+    }
+    g.count += e.count || 1;
+    if (first < g._first) g._first = first;
+    if (last > g._last) g._last = last;
+  }
+  return [...groups.values()]
+    .map((g) => {
+      const { _first, _last, ...rest } = g;
+      return { ...rest, firstTimestamp: new Date(_first).toISOString(), lastTimestamp: new Date(_last).toISOString() };
+    })
+    .sort((a, b) => ts(a.lastTimestamp) - ts(b.lastTimestamp) || rv(a) - rv(b));
+}

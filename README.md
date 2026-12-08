@@ -1,0 +1,257 @@
+# kubectl-sim
+
+A `kubectl` you can run without a cluster. It parses a kubectl command line and
+runs it against [Webernetes](https://github.com/ngrok/webernetes), ngrok's
+simulated Kubernetes cluster that lives entirely in JavaScript. The result is the
+text a real `kubectl` would print: same columns, same `describe` layout, same error
+messages.
+
+```js
+const r = await kubectl.run("kubectl get pods -o wide");
+// { stdout: "NAME                   READY   STATUS    RESTARTS   AGE ...", stderr: "", code: 0 }
+```
+
+It was written for the hands-on levels of the
+[dfd.academy Kubernetes course](https://dfd.academy/courses/#kubernetes): Pods,
+Deployments, Services, ConfigMaps and Secrets, probes, requests and limits,
+rollouts and rollbacks, and the classic broken-pod drills — `CrashLoopBackOff`,
+`OOMKilled`, `describe`, `logs --previous`, events. It runs the same in Node and in
+a browser page, and the cluster clock can be paused and stepped, so a lesson (or
+a test) can jump five minutes ahead in a few milliseconds.
+
+## Install
+
+Not on npm. Install from GitHub:
+
+```sh
+npm install github:alexff91/kubectl-sim
+```
+
+It depends on `@ngrok/webernetes`, pinned to an exact version (0.6.1) because
+Webernetes describes itself as experimental and its internals change.
+
+## Node
+
+```js
+import { createSimulation } from "kubectl-sim";
+
+const sim = await createSimulation({
+  files: {
+    "web.yaml": `
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 3
+  selector:
+    matchLabels: { app: web }
+  template:
+    metadata:
+      labels: { app: web }
+    spec:
+      containers:
+      - name: nginx
+        image: nginx:1.25
+`,
+  },
+});
+
+console.log((await sim.run("kubectl apply -f web.yaml")).stdout);
+// deployment.apps/web created
+
+await sim.advance(10_000); // ten seconds of cluster time
+console.log((await sim.run("kubectl get pods")).stdout);
+
+await sim.close();
+```
+
+`createSimulation(options)` builds a three-node cluster (seed 1, so names and IPs
+repeat from run to run), registers the course images, and returns:
+
+| Field | What it is |
+|---|---|
+| `run(line)` | Run one command line. Resolves to `{ stdout, stderr, code }`. Never throws for a kubectl error; `code` is 1 as in kubectl. |
+| `advance(ms)` | Move cluster time forward. With the default `paused: true`, nothing happens between calls unless you advance. |
+| `fs` | The virtual file system `apply -f` reads from (`readFile`, `writeFile`, `removeFile`, `listDir`, `list`). |
+| `cluster` | The Webernetes `Cluster`, for anything kubectl-sim does not cover. |
+| `kubectl` | The object behind `run`. |
+| `close()` | Stop the cluster. |
+
+Options: `paused` (default `true`; pass `false` to let time run at wall-clock
+speed, as the browser demo does), `files` (initial contents of the virtual FS),
+`images` (extra Webernetes image classes), and any `Cluster` option such as `seed`
+or `nodes`.
+
+Commands that wait in real kubectl (`rollout status`, `delete`) advance the
+paused clock themselves, so `run("kubectl rollout status deployment/web")` returns
+when the rollout is done, in simulated time.
+
+### Your own cluster or file system
+
+```js
+import { Cluster } from "@ngrok/webernetes";
+import { createKubectl, courseImages } from "kubectl-sim";
+
+const cluster = new Cluster({ seed: 7 });
+for (const img of courseImages()) cluster.registerImage(img);
+await cluster.init();
+
+const kubectl = createKubectl(cluster, {
+  fs: { readFile: async (path) => myFiles[path] }, // sync or async; listDir is optional
+  namespace: "default",
+});
+```
+
+`createKubectl` installs the compatibility layer (see below) on the cluster the
+first time; calling it twice is safe.
+
+## Browser
+
+Webernetes imports two npm packages (`buffer`, `events`), so the browser needs a
+bundle. One step:
+
+```sh
+npm install
+npm run build:browser   # esbuild -> dist/kubectl-sim.browser.js (about 620 KB, 175 KB gzip)
+python3 -m http.server 8000
+# open http://localhost:8000/examples/browser.html
+```
+
+`examples/browser.html` is a terminal in one page, without a framework: an input
+line, history on the arrow keys, buttons with example commands, the two YAML files
+it can apply, and "+30 s" / "+5 min" buttons that fast-forward the cluster. It
+imports the bundle with a plain `<script type="module">`:
+
+```js
+import { createSimulation } from "../dist/kubectl-sim.browser.js";
+const sim = await createSimulation({ paused: false, files: { "web.yaml": "..." } });
+const { stdout, stderr } = await sim.run("kubectl get pods");
+```
+
+The build also writes `dist/webernetes-LICENSE` and `dist/webernetes-NOTICE`.
+Keep them next to the bundle wherever you serve it (see Licences).
+
+## Commands
+
+Prefix `kubectl` or `k` is optional. Every command takes `-n/--namespace`.
+
+| Command | Flags and forms |
+|---|---|
+| `get` | pods/po, deployments/deploy, replicasets/rs, services/svc, configmaps/cm, secrets, namespaces/ns, nodes/no, events/ev, `all`; several types at once (`get deploy,svc`), `TYPE/NAME`; `-A`, `-l`, `-o wide\|yaml\|json\|name`, `--show-labels`, `--no-headers`, `--sort-by`, `--ignore-not-found` |
+| `describe` | pod, deployment, service with the real layout; other kinds with a generic one; `-l`, `-A` |
+| `logs` | `POD`, `deploy/NAME`, `-c`, `-p/--previous`, `--tail`, `--timestamps` |
+| `apply` | `-f FILE`, `-f DIR` (with `-R`), multi-document YAML or JSON, `List`; `--dry-run=client`, `-o yaml\|json\|name`; created / configured / unchanged |
+| `create` | `-f FILE`; `deployment NAME --image --replicas --port`; `namespace`; `configmap NAME --from-literal --from-file`; `secret generic NAME --from-literal --from-file`; `--dry-run=client -o yaml` |
+| `run` | `NAME --image`, `--restart`, `--port`, `--env`, `--labels`, `--command -- ...`, `--dry-run=client -o yaml` |
+| `scale` | `deployment/NAME --replicas`, `--current-replicas` |
+| `set image` | `deployment/NAME CONTAINER=IMAGE` |
+| `expose` | `deployment NAME` or `pod NAME`, `--port`, `--target-port`, `--type ClusterIP\|NodePort`, `--name`, `--selector`, `--dry-run=client -o yaml` |
+| `delete` | `TYPE NAME...`, `TYPE/NAME`, `-f`, `-l`, `--all`, `-A`, `--force --grace-period=0`, `--wait=false`, `--ignore-not-found` |
+| `rollout` | `status` (`--timeout`, `--watch=false`), `history` (`--revision`), `undo` (`--to-revision`), `restart` |
+| `exec` | `POD -- COMMAND ...`, `-c`; non-interactive only |
+| `api-resources`, `version`, `help` | |
+
+Kinds you can apply: Pod, Deployment, ReplicaSet, Service, Namespace, ConfigMap,
+Secret. A ConfigMap or Secret can be used through `env[].valueFrom` and `envFrom`
+(with `prefix`); a missing one shows up as `CreateContainerConfigError`, as on a
+real cluster.
+
+### Course images
+
+Webernetes has no registry; images are small JavaScript programs. Besides its
+own (`busybox:1.36`, `hashicorp/http-echo:1.0`, `crccheck/hello-world:1.0`,
+`registry.k8s.io/e2e-test-images/agnhost:2.40`), kubectl-sim registers:
+
+- `nginx:1.25`, `nginx:1.26`, `nginx:1.27` — serve the welcome page on port 80 and
+  print nginx's start-up lines and access log, so `logs` has something real-looking
+  to show. Changing the tag gives a rolling update; a tag that does not exist
+  (`nginx:1.2.3`) gives `ErrImagePull` / `ImagePullBackOff`.
+- `polinux/stress` — the image the Kubernetes documentation uses in
+  [Assign Memory Resources](https://kubernetes.io/docs/tasks/configure-pod-container/assign-memory-resource/).
+  `stress --vm 1 --vm-bytes 250M` under a `100Mi` limit is killed: exit code 137,
+  reason `OOMKilled`, restarts with back-off into `CrashLoopBackOff`. Under the
+  limit it keeps running.
+
+To add your own image, extend Webernetes's `BaseImage` and pass it in `images`.
+Call `markOOMKilled(ctx)` before returning 137 if your image should look
+OOM-killed.
+
+## Not supported
+
+- Ingress, Job, CronJob, StatefulSet, DaemonSet, PersistentVolume(Claim), RBAC,
+  CRDs. `apply` of one of these fails with the real
+  `resource mapping not found ... ensure CRDs are installed first` error.
+- Helm, `kubectl kustomize`, `apply -k`.
+- `-w/--watch` and `logs -f`: there is no stream to follow; they fail with a
+  message saying to run the command again.
+- Interactive `exec -it` / `run -it`, `port-forward`, `attach`, `cp`, `top`,
+  `edit`, `patch`, `label`, `annotate`, `-o jsonpath`, `-o custom-columns`.
+- Resource requests and limits are stored and shown, but the scheduler ignores
+  them and nothing enforces CPU. Memory is enforced only by images that check it
+  (`polinux/stress`).
+- Volumes: none. `describe pod` prints an empty `Volumes:` section.
+
+## How close is the output to real kubectl
+
+Each format is written from the kubectl source of Kubernetes v1.34, not from
+memory. Where it comes from:
+
+| Output | Source followed |
+|---|---|
+| Table columns and cells (`get`, `-o wide`) | `pkg/printers/internalversion/printers.go` |
+| Column alignment | Go `text/tabwriter`, ported, with kubectl's settings from `cli-runtime/pkg/printers/tabwriter.go` |
+| `AGE` and every "ago" | `apimachinery/pkg/util/duration/duration.go` (`HumanDuration`), ported |
+| `describe` layout, events table, `(x5 over 3m)` | `kubectl/pkg/describe/describe.go` |
+| "No resources found in X namespace.", blank line between types | `kubectl/pkg/cmd/get/get.go` |
+| `pod "x" deleted from default namespace` | `kubectl/pkg/cmd/delete/delete.go` |
+| rollout messages | `kubectl/pkg/polymorphichelpers/rollout_status.go`, `history.go`, `rollback.go` |
+| `create deployment` defaults (container named after the image) | `kubectl/pkg/cmd/create/create_deployment.go` |
+| `-o yaml` | sigs.k8s.io/yaml over go-yaml v2: sorted keys, unindented lists, its quoting rules |
+| API errors (`Error from server (NotFound) ...`, `Invalid value ...`) | the Status objects of the API server and `kubectl/pkg/cmd/util/helpers.go` |
+
+Known differences:
+
+- Times print in UTC; real kubectl uses the local zone.
+- Webernetes never bumps `metadata.generation`, so `rollout status` decides from the
+  ReplicaSets, and `-o yaml` shows no `generation`/`observedGeneration`.
+- Webernetes writes every event once; kubectl-sim groups identical events when it
+  prints them, so `count` and `(xN over T)` look like a real cluster.
+- `rollout undo` is client-side, as in kubectl. The deployment controller in
+  Webernetes has no rollback path, and does not need one for this.
+- The `last-applied-configuration` annotation is stored, hidden from `describe`
+  and `-o yaml` output.
+- Node `VERSION` and a few node fields are empty; Webernetes does not model them.
+- There is no `kubernetes` Service in `default`, and Service IPs start at `10.96.0.1`.
+- `-o json` keeps object field order close to the Go structs, not exact.
+
+### Compatibility layer
+
+Webernetes does not set a reason on terminated containers, has no ConfigMaps or
+Secrets for env, and has no logs API. kubectl-sim fills those gaps from the
+outside (`src/sim.js`): it wraps each node's runtime to report `Error`,
+`Completed` or `OOMKilled`, wraps the kubelet's env builder to resolve ConfigMap
+and Secret references, and records container output for `logs`. Two of these
+touch non-public parts of Webernetes, which is why the version is pinned.
+`FEASIBILITY.md` has the full evidence and the scripts that produced it.
+
+## Tests
+
+```sh
+npm test
+```
+
+`node:test`, no other test framework. The tests drive the simulated clock, so the
+whole suite takes a few seconds.
+
+## Licences and credits
+
+kubectl-sim is MIT (see `LICENSE`).
+
+It runs on [Webernetes](https://github.com/ngrok/webernetes) by ngrok, Apache-2.0,
+which is itself derived from Kubernetes (Copyright The Kubernetes Authors).
+Neither kubectl-sim nor Webernetes is affiliated with the Kubernetes project or
+the CNCF. `src/duration.js` is a translation of Kubernetes's `duration.go`
+(Apache-2.0) and `src/tabwriter.js` of Go's `text/tabwriter` (BSD-3-Clause); see
+`NOTICE`. If you serve the browser bundle, it contains Webernetes, so serve its
+licence and NOTICE with it (`npm run build:browser` puts them in `dist/`).
