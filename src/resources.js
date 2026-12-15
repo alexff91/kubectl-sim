@@ -98,6 +98,37 @@ function clone(o) {
   return o === undefined ? o : structuredClone(o);
 }
 
+// "nginx:1.25" as containerd names it: "docker.io/library/nginx:1.25".
+export function containerdImageRef(ref) {
+  let r = String(ref);
+  const first = r.split("/")[0];
+  if (!(r.includes("/") && (/[.:]/.test(first) || first === "localhost"))) {
+    r = (r.includes("/") ? "docker.io/" : "docker.io/library/") + r;
+  }
+  const last = r.split("/").at(-1);
+  if (!last.includes(":") && !last.includes("@")) r += ":latest";
+  return r;
+}
+
+// Webernetes words some kubelet events differently from a v1.34 kubelet with
+// containerd. Rewrite them to the text a real cluster shows (captured on k3s
+// v1.34.1): Pulled, Created, Started, and the image-not-found Failed.
+export function realEvent(e) {
+  const msg = String(e?.message ?? "");
+  const container = /\{([^}]+)\}$/.exec(e?.involvedObject?.fieldPath ?? "")?.[1];
+  let m = msg;
+  if (e?.reason === "Pulled") m = m.replace(/ already present on machine and can be accessed by the pod$/, " already present on machine");
+  else if (e?.reason === "Created" && m === "Container created" && container) m = `Created container: ${container}`;
+  else if (e?.reason === "Started" && m === "Container started" && container) m = `Started container ${container}`;
+  else if (e?.reason === "Failed") {
+    m = m.replace(
+      /failed to pull and unpack image "([^"]+)": failed to resolve reference "([^"]+)": (\S+): not found/,
+      (_all, a, b, c) => `failed to pull and unpack image "${containerdImageRef(a)}": failed to resolve reference "${containerdImageRef(b)}": ${containerdImageRef(c)}: not found`,
+    );
+  }
+  return m === msg ? e : { ...e, message: m };
+}
+
 export const TYPES = [
   {
     resource: "pods",
@@ -179,8 +210,11 @@ export const TYPES = [
     apiVersion: "v1",
     group: "",
     namespaced: true,
-    list: (c, ns) => (ns ? core(c).listNamespacedEvent({ namespace: ns }) : core(c).listEventForAllNamespaces({})),
-    read: (c, ns, name) => core(c).readNamespacedEvent({ namespace: ns, name }),
+    list: async (c, ns) => {
+      const l = await (ns ? core(c).listNamespacedEvent({ namespace: ns }) : core(c).listEventForAllNamespaces({}));
+      return { ...l, items: (l.items ?? []).map(realEvent) };
+    },
+    read: async (c, ns, name) => realEvent(await core(c).readNamespacedEvent({ namespace: ns, name })),
     del: (c, ns, name) => core(c).deleteNamespacedEvent({ namespace: ns, name }),
   },
   {

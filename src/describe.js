@@ -272,8 +272,10 @@ export function describePod(pod, events, now) {
   const s = pod.status ?? {};
   w.write(0, `Name:\t${m.name}\n`);
   w.write(0, `Namespace:\t${m.namespace}\n`);
-  if (pod.spec?.priority !== undefined) w.write(0, `Priority:\t${pod.spec.priority}\n`);
-  if (pod.spec?.serviceAccountName) w.write(0, `Service Account:\t${pod.spec.serviceAccountName}\n`);
+  // A real API server's Priority and ServiceAccount admission plugins set
+  // these on every pod; Webernetes has no admission, so default them here.
+  w.write(0, `Priority:\t${pod.spec?.priority ?? 0}\n`);
+  w.write(0, `Service Account:\t${pod.spec?.serviceAccountName || "default"}\n`);
   w.write(0, pod.spec?.nodeName ? `Node:\t${pod.spec.nodeName}/${s.hostIP ?? ""}\n` : "Node:\t<none>\n");
   if (s.startTime) w.write(0, `Start Time:\t${rfc1123z(s.startTime)}\n`);
   printLabelsMultiline(w, "Labels", m.labels);

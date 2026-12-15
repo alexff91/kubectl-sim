@@ -166,7 +166,11 @@ own (`busybox:1.36`, `hashicorp/http-echo:1.0`, `crccheck/hello-world:1.0`,
 - `nginx:1.25`, `nginx:1.26`, `nginx:1.27` — serve the welcome page on port 80 and
   print nginx's start-up lines and access log, so `logs` has something real-looking
   to show. Changing the tag gives a rolling update; a tag that does not exist
-  (`nginx:1.2.3`) gives `ErrImagePull` / `ImagePullBackOff`.
+  (`nginx:1.2.3`) gives `ErrImagePull` / `ImagePullBackOff`. Each tag reports
+  the last release of its line (1.25.5, 1.26.3, 1.27.5), as the official images
+  do. `kubectl exec` answers `nginx -v` and `cat /etc/hostname` (the pod name);
+  other commands fail as a missing executable. A stopped nginx exits 0
+  (`Completed`), as the real image does.
 - `polinux/stress` — the image the Kubernetes documentation uses in
   [Assign Memory Resources](https://kubernetes.io/docs/tasks/configure-pod-container/assign-memory-resource/).
   `stress --vm 1 --vm-bytes 250M` under a `100Mi` limit is killed: exit code 137,
@@ -191,6 +195,11 @@ OOM-killed.
   them and nothing enforces CPU. Memory is enforced only by images that check it
   (`polinux/stress`).
 - Volumes: none. `describe pod` prints an empty `Volumes:` section.
+- Updating a live Pod: kubectl-sim allows the same fields as the API server
+  (container images, `activeDeadlineSeconds`, added tolerations, grace period)
+  only when the pod was created with `apply`, since it compares with the
+  last-applied configuration. For a pod made by `kubectl run` and then applied,
+  any change goes through.
 
 ## How close is the output to real kubectl
 
@@ -224,6 +233,41 @@ Known differences:
 - Node `VERSION` and a few node fields are empty; Webernetes does not model them.
 - There is no `kubernetes` Service in `default`, and Service IPs start at `10.96.0.1`.
 - `-o json` keeps object field order close to the Go structs, not exact.
+
+Compared with a real k3s v1.34.1 cluster on the Pods level of the course
+(`test/capture-k3s.test.js` pins the real output; the remaining differences):
+
+- No service-account token volume. A real pod has a `kube-api-access-xxxxx`
+  projected volume: `describe pod` lists it under `Volumes:` and as a mount
+  under the container's `Mounts:`; kubectl-sim prints `<none>` for both. This
+  also shifts the column of the `Volumes:` ... `Tolerations:` block by one
+  space.
+- No default tolerations. A real pod gets `node.kubernetes.io/not-ready` and
+  `node.kubernetes.io/unreachable` (`NoExecute`, 300 s); kubectl-sim prints
+  `Tolerations: <none>`.
+- `Priority: 0` and `Service Account: default` are shown by `describe pod`,
+  but not stored on the pod, so `-o yaml` has no `priority`,
+  `serviceAccountName`, `preemptionPolicy`, `tolerations` or `volumes`.
+- Containers start in well under a second of cluster time, so right after
+  `kubectl run` the pod is `Pending` / `ContainerCreating` (as on a real
+  cluster) but its events already include `Pulled`, `Created` and `Started`;
+  a real cluster shows only `Scheduled` at that moment. All images are
+  "already present", so there is no `Pulling` / `Successfully pulled` pair
+  for a tag first used by an update.
+- Changing a field of a live Pod that may not change prints the first line of
+  the API server's error (`spec: Forbidden: pod updates may not change fields
+  other than ...`) but not the spec diff a real API server appends.
+- `kind: pod` (wrong case) gives the API server's BadRequest with the upstream
+  scheme path `k8s.io/apimachinery@v1.34.1/...`; k3s prints its own build
+  (`v1.34.1-k3s1`). The message is the one for a create; kubectl-sim uses it
+  even if an object of that name exists.
+- An invalid name on `apply` prints only the RFC 1123 error. On the k3s
+  capture the same file produced three bullets (also "field is immutable" and
+  the pod-update error); kubectl-sim prints the single-error form a fresh
+  create gives.
+- `exec` of a missing command: the error lacks the exec ID that containerd
+  puts after `failed to start exec`, and commands a real image has but the
+  simulated one does not (`ls` in nginx, for one) fail as missing.
 
 ### Compatibility layer
 

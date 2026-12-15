@@ -38,13 +38,26 @@ function nowMs(ctx) {
   return ctx.container?.runtime?.clock?.nowMs?.() ?? Date.now();
 }
 
+// The last release of each nginx line the course uses, which is what the
+// official image tag resolves to: `nginx -v` in nginx:1.25 says 1.25.5.
+export const NGINX_RELEASES = { "1.25": "1.25.5", "1.26": "1.26.3", "1.27": "1.27.5" };
+
 export function nginxImage(version) {
+  const release = NGINX_RELEASES[version] ?? version;
   return class NginxImage extends BaseImage {
     static imageName = "nginx";
     static imageVersion = version;
     defaultCommand = ["nginx", "-g", "daemon off;"];
 
     async exec(ctx, argv) {
+      if (argv[0] === "nginx" && argv[1] === "-v" && argv.length === 2) {
+        ctx.writeStderr(`nginx version: nginx/${release}\n`);
+        return 0;
+      }
+      if (argv[0] === "cat" && argv[1] === "/etc/hostname" && argv.length === 2) {
+        ctx.writeStdout(`${ctx.pod?.name ?? ""}\n`);
+        return 0;
+      }
       if (argv[0] !== "nginx") return super.exec(ctx, argv);
       const t = nginxTime(nowMs(ctx));
       ctx.writeStdout(
@@ -52,7 +65,7 @@ export function nginxImage(version) {
           "/docker-entrypoint.sh: Configuration complete; ready for start up\n",
       );
       ctx.writeStderr(
-        `${t} [notice] 1#1: nginx/${version}\n` + `${t} [notice] 1#1: start worker processes\n`,
+        `${t} [notice] 1#1: nginx/${release}\n` + `${t} [notice] 1#1: start worker processes\n`,
       );
       ctx.listenHttp(80, async (_c, req) => {
         const path = req.url?.pathname ?? "/";
@@ -65,7 +78,10 @@ export function nginxImage(version) {
         );
         return { status, header: { "content-type": ["text/html"] }, body };
       });
-      return await ctx.waitUntilKilled();
+      // The official image stops nginx with SIGQUIT (graceful) and nginx exits
+      // 0, so a stopped container is "Completed", exit code 0, not 143.
+      const code = await ctx.waitUntilKilled();
+      return code === 143 ? 0 : code;
     }
   };
 }

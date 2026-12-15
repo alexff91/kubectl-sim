@@ -108,10 +108,10 @@ test("describe pod follows kubectl describe layout", async () => {
   const r = await run(`kubectl describe ${name}`);
   assert.equal(r.code, 0);
   for (const re of [
-    /^Name: {9}web-/,
-    /\nNamespace: {4}default\n/,
-    /\nNode: {9}node-\d\/192\.168\.1\.\d\n/,
-    /\nStatus: {7}Running\n/,
+    /^Name: {13}web-/,
+    /\nNamespace: {8}default\nPriority: {9}0\nService Account: {2}default\n/,
+    /\nNode: {13}node-\d\/192\.168\.1\.\d\n/,
+    /\nStatus: {11}Running\n/,
     /\nControlled By: {2}ReplicaSet\/web-/,
     /\nContainers:\n  nginx:\n    Container ID: +simulator:\/\//,
     /\n    State: +Running\n      Started: +\w{3}, \d\d \w{3} \d{4}/,
@@ -172,7 +172,7 @@ test("run, create, dry-run output", async () => {
   const y = await run("kubectl run two --image=nginx --dry-run=client -o yaml");
   assert.equal(
     y.stdout,
-    "apiVersion: v1\nkind: Pod\nmetadata:\n  creationTimestamp: null\n  labels:\n    run: two\n  name: two\nspec:\n  containers:\n  - image: nginx\n    name: two\n    resources: {}\n  dnsPolicy: ClusterFirst\n  restartPolicy: Always\nstatus: {}\n",
+    "apiVersion: v1\nkind: Pod\nmetadata:\n  labels:\n    run: two\n  name: two\nspec:\n  containers:\n  - image: nginx\n    name: two\n    resources: {}\n  dnsPolicy: ClusterFirst\n  restartPolicy: Always\nstatus: {}\n",
   );
   assert.equal((await run("kubectl get pod two")).code, 1);
   assert.equal((await run("kubectl create namespace team-a")).stdout, "namespace/team-a created\n");

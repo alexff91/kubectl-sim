@@ -24,12 +24,12 @@ import {
 } from "./resources.js";
 import { headers, rowFor, aggregateEvents } from "./printers.js";
 import { describePod, describeDeployment, describeService, SIM_PREFIX } from "./describe.js";
-import { installCompat, advance, containerLog } from "./sim.js";
+import { installCompat, advance, containerLog, settle } from "./sim.js";
 import { createMemoryFs } from "./vfs.js";
 import { validate } from "./validate.js";
 import { applyDefaults } from "./defaults.js";
 
-export const VERSION = "0.1.0";
+export const VERSION = "0.1.1";
 const LAST_APPLIED = "kubectl.kubernetes.io/last-applied-configuration";
 const REVISION = "deployment.kubernetes.io/revision";
 const CHANGE_CAUSE = "kubernetes.io/change-cause";
@@ -518,7 +518,16 @@ async function cmdLogs(state, args, io) {
   if (flags.follow) throw new CmdError("--follow is not supported by kubectl-sim; run the command again to see new lines");
   if (positional.length === 0) throw new CmdError("expected POD or TYPE/NAME is a required argument for the logs command\nSee 'kubectl logs -h' for help and examples");
   const namespace = ns(state, flags);
-  const pod = await podForTarget(state, positional[0], namespace, io);
+  let pod;
+  try {
+    pod = await podForTarget(state, positional[0], namespace, io);
+  } catch (e) {
+    // kubectl logs POD (no TYPE/) words a missing pod its own way (k3s v1.34.1).
+    if (e instanceof ServerError && e.reason === "NotFound" && !positional[0].includes("/")) {
+      throw new CmdError(`error from server (NotFound): pods "${positional[0]}" not found in namespace "${namespace}"`);
+    }
+    throw e;
+  }
   if (positional.length > 1 && !flags.container) flags.container = positional[1];
   const cname = pickContainer(pod, flags.container, io);
   const cs = (pod.status?.containerStatuses ?? []).find((s) => s.name === cname);
@@ -534,7 +543,7 @@ async function cmdLogs(state, args, io) {
     else {
       const reason = st.waiting?.reason ?? "ContainerCreating";
       if (reason === "ErrImagePull" || reason === "ImagePullBackOff") {
-        throw new ServerError("BadRequest", `container "${cname}" in pod "${podName}" is waiting to start: trying and failing to pull image`);
+        throw new ServerError("BadRequest", `container "${cname}" in pod "${podName}" is waiting to start: image can't be pulled`);
       }
       throw new ServerError("BadRequest", `container "${cname}" in pod "${podName}" is waiting to start: ${reason}`);
     }
@@ -599,8 +608,18 @@ function checkObject(state, doc, flags) {
   if (missing.length) {
     throw new CmdError(`error validating "${path}": error validating data: [${missing.join(", ")}]; if you choose to ignore these errors, turn validation off with --validate=false`);
   }
-  const t = findTypeByKind(obj.kind, obj.apiVersion);
+  let t = findTypeByKind(obj.kind, obj.apiVersion);
   const name = obj.metadata?.name ?? "";
+  let badKind;
+  if (!t) {
+    // kubectl's REST mapper matches the kind case-insensitively ("pod"), so the
+    // object reaches the API server, whose scheme does not (k3s v1.34.1).
+    t = TYPES.find((x) => x.kind.toLowerCase() === String(obj.kind).toLowerCase() && x.apiVersion === obj.apiVersion);
+    if (t) {
+      const version = String(obj.apiVersion).split("/").at(-1);
+      badKind = `${obj.kind} in version "${version}" cannot be handled as a ${t.kind}: no kind "${obj.kind}" is registered for version "${obj.apiVersion}" in scheme "k8s.io/apimachinery@v1.34.1/pkg/runtime/scheme.go:110"`;
+    }
+  }
   if (!t) {
     throw new CmdError(`resource mapping not found for name: "${name}" namespace: "${obj.metadata?.namespace ?? ""}" from "${path}": no matches for kind "${obj.kind}" in version "${obj.apiVersion}"\nensure CRDs are installed first`);
   }
@@ -614,7 +633,28 @@ function checkObject(state, doc, flags) {
     }
     namespace = objNs || flagNs || state.defaultNamespace;
   }
-  return { t, name, namespace };
+  return { t, name, namespace, badKind };
+}
+
+// ValidatePodUpdate (pkg/apis/core/validation): on a live Pod only container
+// images, activeDeadlineSeconds, added tolerations and the grace period may
+// change. The API server also prints a diff of the spec; we do not.
+const POD_UPDATE_FORBIDDEN =
+  "spec: Forbidden: pod updates may not change fields other than `spec.containers[*].image`,`spec.initContainers[*].image`,`spec.activeDeadlineSeconds`,`spec.tolerations` (only additions to existing tolerations),`spec.terminationGracePeriodSeconds` (allow it to be set to 1 if it was previously negative)";
+
+function podUpdateForbidden(oldSpec, newSpec) {
+  const a = structuredClone(oldSpec ?? {});
+  const b = newSpec ?? {};
+  for (const key of ["containers", "initContainers"]) {
+    if ((a[key]?.length ?? 0) !== (b[key]?.length ?? 0)) return true;
+    (a[key] ?? []).forEach((c, i) => (c.image = b[key][i].image));
+  }
+  const kept = (a.tolerations ?? []).every((t) => (b.tolerations ?? []).some((u) => canonicalJson(u) === canonicalJson(t)));
+  if (!kept) return true;
+  a.tolerations = b.tolerations;
+  a.activeDeadlineSeconds = b.activeDeadlineSeconds;
+  a.terminationGracePeriodSeconds = b.terminationGracePeriodSeconds;
+  return canonicalJson(a) !== canonicalJson(b);
 }
 
 function prepared(obj, t, namespace) {
@@ -696,7 +736,12 @@ async function applyOrCreateFiles(state, flags, io, mode) {
   const dryRun = flags["dry-run"] === "client" || flags["dry-run"] === "server" || flags["dry-run"] === "true";
   let failed = false;
   for (const doc of docs) {
-    const { t, name, namespace } = checkObject(state, doc, flags);
+    const { t, name, namespace, badKind } = checkObject(state, doc, flags);
+    if (badKind) {
+      io.err(`Error from server (BadRequest): error when creating "${doc.path}": ${badKind}\n`);
+      failed = true;
+      continue;
+    }
     const desired = prepared(doc.obj, t, namespace);
     const invalid = validate(desired);
     if (invalid) {
@@ -732,6 +777,19 @@ async function applyOrCreateFiles(state, flags, io, mode) {
         }
       }
       verb = same ? "unchanged" : "configured";
+      if (t.kind === "Pod" && verb === "configured" && last && flags["dry-run"] !== "client") {
+        let oldSpec;
+        try {
+          oldSpec = JSON.parse(last).spec;
+        } catch {
+          oldSpec = undefined;
+        }
+        if (oldSpec && podUpdateForbidden(oldSpec, desired.spec)) {
+          io.err(`The Pod "${name}" is invalid: ${POD_UPDATE_FORBIDDEN}\n`);
+          failed = true;
+          continue;
+        }
+      }
     }
     if (!dryRun && verb !== "unchanged") {
       try {
@@ -750,7 +808,16 @@ async function applyOrCreateFiles(state, flags, io, mode) {
     if (flags.output === "name") io.out(`${kindString(t)}/${name}\n`);
     else io.out(`${kindString(t)}/${name} ${verb}${dryRun ? ` (${flags["dry-run"] === "server" ? "server dry run" : "dry run"})` : ""}\n`);
   }
+  await letControllersReact();
   return failed ? 1 : 0;
+}
+
+// On a real cluster the scheduler and kubelet act within milliseconds of a
+// create, so the next command already sees the pod Pending/ContainerCreating
+// on a node. Let the simulator's pending promise chains run, without moving
+// the clock.
+async function letControllersReact() {
+  for (let i = 0; i < 4; i++) await settle();
 }
 
 // ---------------------------------------------------------------------------
@@ -796,6 +863,7 @@ async function createAndReport(state, flags, io, t, obj) {
   }
   if (t.create) await t.create(state.cluster, namespace, desired);
   else await createViaApi(state, t, namespace, desired);
+  await letControllersReact();
   if (flags.output === "yaml" || flags.output === "json") {
     io.out(printObjects([await readItem(state.cluster, t, namespace, obj.metadata.name)], flags.output, true));
   } else if (flags.output === "name") io.out(`${kindString(t)}/${obj.metadata.name}\n`);
@@ -865,12 +933,12 @@ async function cmdCreate(state, args, io) {
     const obj = {
       apiVersion: "apps/v1",
       kind: "Deployment",
-      metadata: { creationTimestamp: null, labels, name, ...(flags.namespace ? { namespace } : {}) },
+      metadata: { labels, name, ...(flags.namespace ? { namespace } : {}) },
       spec: {
         replicas: flags.replicas,
         selector: { matchLabels: { ...labels } },
         strategy: {},
-        template: { metadata: { creationTimestamp: null, labels: { ...labels } }, spec: { containers } },
+        template: { metadata: { labels: { ...labels } }, spec: { containers } },
       },
       status: {},
     };
@@ -879,7 +947,7 @@ async function cmdCreate(state, args, io) {
   if (what === "namespace" || what === "ns") {
     const name = rest[0];
     if (!name) throw new CmdError("exactly one NAME is required, got 0");
-    return createAndReport(state, flags, io, findType("namespaces"), { apiVersion: "v1", kind: "Namespace", metadata: { creationTimestamp: null, name }, spec: {}, status: {} });
+    return createAndReport(state, flags, io, findType("namespaces"), { apiVersion: "v1", kind: "Namespace", metadata: { name }, spec: {}, status: {} });
   }
   if (what === "configmap" || what === "cm") {
     const name = rest[0];
@@ -891,7 +959,7 @@ async function cmdCreate(state, args, io) {
       if (text === undefined) throw new CmdError(`error reading ${path}: no such file or directory`);
       data[key] = text;
     }
-    return createAndReport(state, flags, io, findType("configmaps"), { apiVersion: "v1", kind: "ConfigMap", metadata: { creationTimestamp: null, name, ...(flags.namespace ? { namespace } : {}) }, data });
+    return createAndReport(state, flags, io, findType("configmaps"), { apiVersion: "v1", kind: "ConfigMap", metadata: { name, ...(flags.namespace ? { namespace } : {}) }, data });
   }
   if (what === "secret") {
     const [sub, name] = rest;
@@ -906,7 +974,7 @@ async function cmdCreate(state, args, io) {
       if (text === undefined) throw new CmdError(`error reading ${path}: no such file or directory`);
       data[key] = encodeBase64(text);
     }
-    return createAndReport(state, flags, io, findType("secrets"), { apiVersion: "v1", data, kind: "Secret", metadata: { creationTimestamp: null, name, ...(flags.namespace ? { namespace } : {}) }, type: flags.type ?? "Opaque" });
+    return createAndReport(state, flags, io, findType("secrets"), { apiVersion: "v1", data, kind: "Secret", metadata: { name, ...(flags.namespace ? { namespace } : {}) }, type: flags.type ?? "Opaque" });
   }
   throw new CmdError(`kubectl-sim cannot create "${what}"; supported: deployment, namespace, configmap, secret generic, -f FILE`);
 }
@@ -950,7 +1018,7 @@ async function cmdRun(state, args, io) {
   const obj = {
     apiVersion: "v1",
     kind: "Pod",
-    metadata: { creationTimestamp: null, labels, name, ...(flags.namespace ? { namespace: flags.namespace } : {}) },
+    metadata: { labels, name, ...(flags.namespace ? { namespace: flags.namespace } : {}) },
     spec: { containers: [container], dnsPolicy: "ClusterFirst", restartPolicy: flags.restart },
     status: {},
   };
@@ -1079,7 +1147,7 @@ async function cmdExpose(state, args, io) {
   const svc = {
     apiVersion: "v1",
     kind: "Service",
-    metadata: { creationTimestamp: null, ...(obj.metadata.labels ? { labels: { ...obj.metadata.labels } } : {}), name: svcName, ...(flags.namespace ? { namespace } : {}) },
+    metadata: { ...(obj.metadata.labels ? { labels: { ...obj.metadata.labels } } : {}), name: svcName, ...(flags.namespace ? { namespace } : {}) },
     spec: { ports, selector: { ...selector }, ...(flags.type ? { type: flags.type } : {}) },
     status: { loadBalancer: {} },
   };
@@ -1089,7 +1157,6 @@ async function cmdExpose(state, args, io) {
     return 0;
   }
   if (svc.metadata.namespace === undefined) svc.metadata.namespace = namespace;
-  delete svc.metadata.creationTimestamp;
   delete svc.status;
   try {
     await state.cluster.api.corev1.readNamespacedService({ namespace, name: svcName });
@@ -1374,7 +1441,7 @@ async function cmdExec(state, args, io) {
   const cname = pickContainer(pod, flags.container, io);
   const cs = (pod.status?.containerStatuses ?? []).find((s) => s.name === cname);
   if (!cs?.state?.running) {
-    throw new CmdError(`unable to upgrade connection: container not found ("${cname}")`);
+    throw new CmdError(`Internal error occurred: unable to upgrade connection: container not found ("${cname}")`);
   }
   let res;
   try {

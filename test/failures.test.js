@@ -71,7 +71,7 @@ test("ImagePullBackOff / ErrImagePull and the logs error for a container that ne
   assert.match((await sim.run("kubectl get pod typo")).stdout, /\ntypo +0\/1 +(ImagePullBackOff|ErrImagePull) +0 /);
   const logs = await sim.run("kubectl logs typo");
   assert.equal(logs.code, 1);
-  assert.equal(logs.stderr, 'Error from server (BadRequest): container "typo" in pod "typo" is waiting to start: trying and failing to pull image\n');
+  assert.equal(logs.stderr, `Error from server (BadRequest): container "typo" in pod "typo" is waiting to start: image can't be pulled\n`);
   const prev = await sim.run("kubectl logs typo --previous");
   assert.equal(prev.stderr, 'Error from server (BadRequest): previous terminated container "typo" in pod "typo" not found\n');
   const d = (await sim.run("kubectl describe pod typo")).stdout;
