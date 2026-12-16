@@ -269,6 +269,31 @@ Compared with a real k3s v1.34.1 cluster on the Pods level of the course
   puts after `failed to start exec`, and commands a real image has but the
   simulated one does not (`ls` in nginx, for one) fail as missing.
 
+Compared with the same k3s v1.34.1 on the Deployments and ReplicaSets level
+(`test/capture-k3s-l2.test.js`, captured 16 Dec 2026). Fixed in 0.1.2 to match it:
+`create deployment`'s own "failed to create deployment: … already exists";
+`scale`'s "no objects passed to scale …" and `required flag(s) "replicas" not set`;
+pods that appear (`ContainerCreating`) and stop (`Terminating`) the moment
+`scale` returns; a deleted Deployment's ReplicaSets removed at once and a deleted
+ReplicaSet remade at once (kubectl's background propagation, which Webernetes's
+collector only does on its timer); `describe rs`; the revision annotation in
+`describe deployment`; v1.34's JSON form of a map in `Invalid value: {"app":"api"}`.
+What still differs:
+
+- The `pod-template-hash` (and so every ReplicaSet and pod name) is not the one a
+  real cluster computes for the same template: `web-76b475fc77` here,
+  `web-7f8f9d5f9d` on k3s. Real names are deterministic too; they come from an
+  FNV hash of Go's dump of the template, which is not reproduced.
+- Pods stop faster: right after `delete deployment` their pods are already gone
+  or `Completed`; k3s still showed them `Terminating`.
+- All replicas of a scale become ready together, so `rollout status` prints one
+  "N of M updated replicas are available" line where k3s printed one per pod.
+- Right after `create deployment`, `get deployments` already shows `UP-TO-DATE 1`;
+  k3s, asked within the same second, still said 0.
+- During a rolling update the new ReplicaSet's `CURRENT` runs ahead of k3s's by
+  one pod at the first instant.
+- `get all` lists no `service/kubernetes` (see above).
+
 ### Compatibility layer
 
 Webernetes does not set a reason on terminated containers, has no ConfigMaps or

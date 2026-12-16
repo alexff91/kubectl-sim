@@ -2,9 +2,11 @@
 // what it is given; a real API server rejects these with the messages below
 // (k8s.io/kubernetes/pkg/apis/apps/validation, pkg/apis/core/validation).
 
+// How the API server prints a map in "Invalid value: …". Up to v1.33 it was Go's %#v
+// (map[string]string{"app":"api"}); v1.34 prints JSON: {"app":"api"} (k3s v1.34.1, 16 Dec 2026).
 function goMap(labels) {
   const keys = Object.keys(labels ?? {}).sort();
-  return `map[string]string{${keys.map((k) => `"${k}":"${labels[k]}"`).join(", ")}}`;
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${JSON.stringify(labels[k])}`).join(",")}}`;
 }
 
 function matches(selector, labels) {

@@ -208,7 +208,7 @@ test("validation errors a real API server would return", async () => {
   );
   const r = await run("kubectl apply -f bad.yaml");
   assert.equal(r.code, 1);
-  assert.equal(r.stderr, 'The Deployment "bad" is invalid: spec.template.metadata.labels: Invalid value: map[string]string{"app":"two"}: `selector` does not match template `labels`\n');
+  assert.equal(r.stderr, 'The Deployment "bad" is invalid: spec.template.metadata.labels: Invalid value: {"app":"two"}: `selector` does not match template `labels`\n');
   sim.fs.writeFile("ing.yaml", "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  name: web\n");
   assert.equal(
     (await run("kubectl apply -f ing.yaml")).stderr,

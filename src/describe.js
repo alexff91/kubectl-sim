@@ -373,6 +373,25 @@ export function describeDeployment(d, oldRSs, newRS, events, now) {
   return w.toString();
 }
 
+// `kubectl describe rs`, after describeReplicaSet in kubectl's describe.go (checked against k3s
+// v1.34.1, 16 Dec 2026). pods: the pods the ReplicaSet controls.
+export function describeReplicaSet(rs, pods, events, now) {
+  const w = new PrefixWriter();
+  const owner = (rs.metadata.ownerReferences ?? []).find((r) => r.controller);
+  w.write(0, `Name:\t${rs.metadata.name}\n`);
+  w.write(0, `Namespace:\t${rs.metadata.namespace}\n`);
+  w.write(0, `Selector:\t${formatLabelSelector(rs.spec?.selector)}\n`);
+  printLabelsMultiline(w, "Labels", rs.metadata.labels);
+  printAnnotationsMultiline(w, "Annotations", rs.metadata.annotations);
+  if (owner) w.write(0, `Controlled By:\t${owner.kind}/${owner.name}\n`);
+  w.write(0, `Replicas:\t${rs.status?.replicas ?? 0} current / ${rs.spec?.replicas ?? 1} desired\n`);
+  const phase = (p) => pods.filter((x) => (x.status?.phase ?? "Pending") === p).length;
+  w.write(0, `Pods Status:\t${phase("Running")} Running / ${phase("Pending")} Waiting / ${phase("Succeeded")} Succeeded / ${phase("Failed")} Failed\n`);
+  describePodTemplate(rs.spec?.template, w);
+  describeEvents(events, w, now);
+  return w.toString();
+}
+
 export function describeService(svc, slices, events, now) {
   const w = new PrefixWriter();
   const spec = svc.spec ?? {};

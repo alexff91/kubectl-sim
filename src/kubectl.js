@@ -23,13 +23,13 @@ import {
   encodeBase64,
 } from "./resources.js";
 import { headers, rowFor, aggregateEvents } from "./printers.js";
-import { describePod, describeDeployment, describeService, SIM_PREFIX } from "./describe.js";
+import { describePod, describeDeployment, describeReplicaSet, describeService, SIM_PREFIX } from "./describe.js";
 import { installCompat, advance, containerLog, settle } from "./sim.js";
 import { createMemoryFs } from "./vfs.js";
 import { validate } from "./validate.js";
 import { applyDefaults } from "./defaults.js";
 
-export const VERSION = "0.1.1";
+export const VERSION = "0.1.2";
 const LAST_APPLIED = "kubectl.kubernetes.io/last-applied-configuration";
 const REVISION = "deployment.kubernetes.io/revision";
 const CHANGE_CAUSE = "kubernetes.io/change-cause";
@@ -386,7 +386,15 @@ async function describeOne(state, t, obj) {
   if (t.kind === "Deployment") {
     const sets = await deploymentReplicaSets(state, obj);
     const { newRS, old } = newAndOld(state, obj, sets);
-    return describeDeployment(obj, old.filter((rs) => (rs.spec?.replicas ?? 0) > 0 || (rs.status?.replicas ?? 0) > 0), newRS, events, now(state));
+    // The deployment controller writes the revision onto the Deployment too; Webernetes only onto
+    // its ReplicaSets, so describe takes it from the newest one.
+    const rev = newRS?.metadata?.annotations?.[REVISION];
+    const shown = rev && !obj.metadata.annotations?.[REVISION] ? { ...obj, metadata: { ...obj.metadata, annotations: { ...obj.metadata.annotations, [REVISION]: rev } } } : obj;
+    return describeDeployment(shown, old.filter((rs) => (rs.spec?.replicas ?? 0) > 0 || (rs.status?.replicas ?? 0) > 0), newRS, events, now(state));
+  }
+  if (t.kind === "ReplicaSet") {
+    const pods = (await listItems(state.cluster, findType("pods"), obj.metadata.namespace)).filter((p) => (p.metadata?.ownerReferences ?? []).some((r) => r.uid === obj.metadata.uid));
+    return describeReplicaSet(obj, pods, events, now(state));
   }
   if (t.kind === "Service") {
     const slices = await state.cluster.api.discoveryv1
@@ -942,7 +950,14 @@ async function cmdCreate(state, args, io) {
       },
       status: {},
     };
-    return createAndReport(state, flags, io, findType("deployments"), obj);
+    // `create deployment` wraps the API's error in its own words (k3s v1.34.1):
+    // error: failed to create deployment: deployments.apps "web" already exists
+    try {
+      return await createAndReport(state, flags, io, findType("deployments"), obj);
+    } catch (e) {
+      if (e instanceof ServerError) throw new CmdError(`failed to create deployment: ${e.message}`);
+      throw e;
+    }
   }
   if (what === "namespace" || what === "ns") {
     const name = rest[0];
@@ -1063,10 +1078,19 @@ async function updateWithRetry(state, t, namespace, name, mutate) {
 
 async function cmdScale(state, args, io) {
   const { flags, positional } = parseFlags(args, { ...NS_FLAGS, replicas: { type: "int", default: -1 }, "current-replicas": { type: "int", default: -1 } }, "kubectl scale");
+  if (!args.some((a) => a === "--replicas" || a.startsWith("--replicas="))) throw new CmdError('required flag(s) "replicas" not set');
   if (flags.replicas < 0) throw new CmdError("The --replicas=COUNT flag is required, and COUNT must be greater than or equal to 0");
   const { t, name } = singleTarget(positional, "scale");
   if (t.kind !== "Deployment" && t.kind !== "ReplicaSet") throw new CmdError(`cannot scale ${t.resource}: only deployments and replicasets can be scaled in kubectl-sim`);
   const namespace = ns(state, flags);
+  // A missing object is kubectl's own error here, not the server's (k3s v1.34.1):
+  // error: no objects passed to scale deployments.apps "nope" not found
+  try {
+    await t.read(state.cluster, namespace, name);
+  } catch (e) {
+    if (isNotFound(e)) throw new CmdError(`no objects passed to scale ${qualifiedResource(t)} "${name}" not found`);
+    throw e;
+  }
   await updateWithRetry(state, t, namespace, name, (obj) => {
     if (flags["current-replicas"] >= 0 && (obj.spec?.replicas ?? 1) !== flags["current-replicas"]) {
       throw new CmdError(`Expected replicas to be ${flags["current-replicas"]}, was ${obj.spec?.replicas ?? 1}`);
@@ -1074,6 +1098,7 @@ async function cmdScale(state, args, io) {
     obj.spec.replicas = flags.replicas;
   });
   io.out(`${kindString(t)}/${name} scaled\n`);
+  await letControllersReact();
   return 0;
 }
 
@@ -1173,11 +1198,15 @@ async function cmdExpose(state, args, io) {
 // delete
 // ---------------------------------------------------------------------------
 
-async function waitGone(state, t, namespace, name) {
+// Gone means: not found, or found with another uid. A controller may make an object of the
+// same name at once (a Deployment remakes a deleted ReplicaSet as web-<same hash>); kubectl
+// waits on the uid, so it returns then too.
+async function waitGone(state, t, namespace, name, uid) {
   const deadline = now(state) + 120000;
   while (now(state) < deadline) {
     try {
-      await t.read(state.cluster, namespace, name);
+      const o = await t.read(state.cluster, namespace, name);
+      if (uid && o?.metadata?.uid && o.metadata.uid !== uid) return true;
     } catch (e) {
       if (isNotFound(e)) return true;
       throw e;
@@ -1242,8 +1271,10 @@ async function cmdDelete(state, args, io) {
   const deleted = [];
   for (const { t, name, namespace: n } of targets) {
     try {
+      const uid = (await t.read(state.cluster, n, name).catch(() => null))?.metadata?.uid;
       await t.del(state.cluster, n, name);
-      deleted.push({ t, name, namespace: n });
+      if (uid && (t.kind === "Deployment" || t.kind === "ReplicaSet")) await cascade(state, n, uid);
+      deleted.push({ t, name, namespace: n, uid });
       const op = flags.force && force ? "force deleted" : "deleted";
       io.out(`${kindString(t)} "${name}" ${op}${t.namespaced ? ` from ${n} namespace` : ""}\n`);
     } catch (e) {
@@ -1255,9 +1286,30 @@ async function cmdDelete(state, args, io) {
     }
   }
   if (flags.wait && !(flags.force && force)) {
-    for (const d of deleted) await waitGone(state, d.t, d.namespace, d.name);
+    for (const d of deleted) await waitGone(state, d.t, d.namespace, d.name, d.uid);
   }
+  await letControllersReact();
   return failed ? 1 : 0;
+}
+
+// kubectl deletes with propagationPolicy Background: on a real cluster the garbage collector
+// removes a Deployment's ReplicaSets, and their pods start Terminating, within a second (k3s
+// v1.34.1, 16 Dec 2026: `get rs` right after `delete deployment web` already said "No resources
+// found"). Webernetes's collector runs on a resync timer instead, so the dependents are deleted
+// here, the way the collector would: everything whose ownerReferences name the deleted uid.
+async function cascade(state, namespace, uid) {
+  for (const r of ["replicasets", "pods"]) {
+    const t = findType(r);
+    const items = await listItems(state.cluster, t, namespace);
+    for (const o of items) {
+      if (!(o.metadata?.ownerReferences ?? []).some((ref) => ref.uid === uid)) continue;
+      const childUid = o.metadata.uid;
+      await t.del(state.cluster, namespace, o.metadata.name).catch((e) => {
+        if (!isNotFound(e)) throw e;
+      });
+      if (r === "replicasets") await cascade(state, namespace, childUid);
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
