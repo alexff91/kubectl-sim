@@ -5,18 +5,58 @@
 import { BaseImage } from "@ngrok/webernetes";
 import { markOOMKilled } from "./oom.js";
 
+// The welcome page of the official image, byte for byte (615 bytes; k3s v1.34.1, 17 Dec 2026).
 const NGINX_PAGE = `<!DOCTYPE html>
 <html>
 <head>
 <title>Welcome to nginx!</title>
+<style>
+html { color-scheme: light dark; }
+body { width: 35em; margin: 0 auto;
+font-family: Tahoma, Verdana, Arial, sans-serif; }
+</style>
 </head>
 <body>
 <h1>Welcome to nginx!</h1>
 <p>If you see this page, the nginx web server is successfully installed and
 working. Further configuration is required.</p>
+
+<p>For online documentation and support please refer to
+<a href="http://nginx.org/">nginx.org</a>.<br/>
+Commercial support is available at
+<a href="http://nginx.com/">nginx.com</a>.</p>
+
+<p><em>Thank you for using nginx.</em></p>
 </body>
 </html>
 `;
+const NGINX_404 = `<html>\r
+<head><title>404 Not Found</title></head>\r
+<body>\r
+<center><h1>404 Not Found</h1></center>\r
+<hr><center>nginx/RELEASE</center>\r
+</body>\r
+</html>\r
+`;
+
+// Who is calling. A Webernetes HTTP handler gets the request but not the peer address; the
+// network announces every request with its hops, so sim.js notes the caller's IP per request id
+// and the access log reads it here.
+const REQUEST_ID = "X-Webernetes-Request-Id";
+const callers = new WeakMap(); // network -> Map(request id -> caller IP)
+export function noteCaller(network, id, ip) {
+  let m = callers.get(network);
+  if (!m) callers.set(network, (m = new Map()));
+  m.set(id, ip);
+  if (m.size > 500) m.delete(m.keys().next().value);
+}
+function callerOf(ctx, req) {
+  const id = req.header?.[REQUEST_ID]?.[0] ?? req.header?.[REQUEST_ID.toLowerCase()]?.[0];
+  const m = callers.get(ctx.runtime?.network);
+  const ip = id !== undefined ? m?.get(id) : undefined;
+  if (id !== undefined) m?.delete(id);
+  return ip;
+}
 
 function pad2(n) {
   return String(n).padStart(2, "0");
@@ -67,15 +107,21 @@ export function nginxImage(version) {
       ctx.writeStderr(
         `${t} [notice] 1#1: nginx/${release}\n` + `${t} [notice] 1#1: start worker processes\n`,
       );
+      let requests = 0; // nginx numbers its connections: *1, *2, …
       ctx.listenHttp(80, async (_c, req) => {
         const path = req.url?.pathname ?? "/";
         const ok = path === "/" || path === "/index.html";
         const status = ok ? 200 : 404;
-        const body = ok ? NGINX_PAGE : "<html><body><h1>404 Not Found</h1></body></html>\n";
+        const body = ok ? NGINX_PAGE : NGINX_404.replace("RELEASE", release);
         const ua = req.header?.["user-agent"]?.[0] ?? req.header?.["User-Agent"]?.[0] ?? "-";
-        ctx.writeStdout(
-          `${ctx.pod?.ip ?? "-"} - - [${accessTime(nowMs(ctx))}] "${req.method} ${path} HTTP/1.1" ${status} ${body.length} "-" "${ua}" "-"\n`,
-        );
+        // $remote_addr is the caller, not this pod
+        const peer = callerOf(ctx, req) ?? "-";
+        requests++;
+        if (!ok) {
+          const host = req.host || req.header?.Host?.[0] || req.url?.host || "";
+          ctx.writeStderr(`${nginxTime(nowMs(ctx))} [error] 30#30: *${requests} open() "/usr/share/nginx/html${path}" failed (2: No such file or directory), client: ${peer}, server: localhost, request: "${req.method} ${path} HTTP/1.1", host: "${host}"\n`);
+        }
+        ctx.writeStdout(`${peer} - - [${accessTime(nowMs(ctx))}] "${req.method} ${path} HTTP/1.1" ${status} ${body.length} "-" "${ua}" "-"\n`);
         return { status, header: { "content-type": ["text/html"] }, body };
       });
       // The official image stops nginx with SIGQUIT (graceful) and nginx exits
@@ -172,8 +218,157 @@ export class StressImage extends BaseImage {
   }
 }
 
+// busybox:1.36 with a wget that answers as BusyBox v1.36.1 does inside a pod (k3s v1.34.1,
+// 17 Dec 2026): the name is looked up through the pod's DNS, a Service with no ready endpoint
+// refuses the connection, a port the Service does not have is silence until the timeout.
+// It never leaves the simulated cluster: a name the cluster DNS does not know is a bad address.
+const IPV4 = /^\d{1,3}(\.\d{1,3}){3}$/;
+
+function wgetArgs(argv) {
+  const o = { quiet: false, out: null, timeout: null, url: null, bad: null };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--") continue;
+    if (!a.startsWith("-") || a === "-") {
+      o.url ??= a;
+      continue;
+    }
+    for (let j = 1; j < a.length; j++) {
+      const f = a[j];
+      if (f === "q") o.quiet = true;
+      else if (f === "S" || f === "c") continue;
+      else if (f === "O" || f === "T") {
+        const rest = a.slice(j + 1);
+        const v = rest !== "" ? rest : argv[++i];
+        if (v === undefined) o.bad = `wget: option requires an argument -- '${f}'`;
+        else if (f === "O") o.out = v;
+        else o.timeout = Number(v);
+        break;
+      } else {
+        o.bad = `wget: invalid option -- '${f}'`;
+        break;
+      }
+    }
+  }
+  return o;
+}
+
+// `wget` with no URL or an unknown option, as busybox:1.36 prints it.
+const WGET_USAGE = `BusyBox v1.36.1 (2023-05-18 22:34:17 UTC) multi-call binary.
+
+Usage: wget [-cqS] [--spider] [-O FILE] [-o LOGFILE] [--header STR]
+\t[--post-data STR | --post-file FILE] [-Y on/off]
+\t[--no-check-certificate] [-P DIR] [-U AGENT] [-T SEC] URL...
+
+Retrieve files via HTTP or FTP
+
+\t--spider\tOnly check URL existence: $? is 0 if exists
+\t--header STR\tAdd STR (of form 'header: value') to headers
+\t--post-data STR\tSend STR using POST method
+\t--post-file FILE\tSend FILE using POST method
+\t--no-check-certificate\tDon't validate the server's certificate
+\t-c\t\tContinue retrieval of aborted transfer
+\t-q\t\tQuiet
+\t-P DIR\t\tSave to DIR (default .)
+\t-S    \t\tShow server response
+\t-T SEC\t\tNetwork read timeout is SEC seconds
+\t-O FILE\t\tSave to FILE ('-' for stdout)
+\t-o LOGFILE\tLog messages to FILE
+\t-U STR\t\tUse STR for User-Agent header
+\t-Y on/off\tUse proxy
+`;
+
+async function busyboxWget(ctx, argv) {
+  const o = wgetArgs(argv);
+  if (o.bad || !o.url) {
+    ctx.writeStderr(`${o.bad ? o.bad + "\n" : ""}${WGET_USAGE}`);
+    return 1;
+  }
+  let u;
+  try {
+    u = new URL(/^[a-z]+:\/\//i.test(o.url) ? o.url : `http://${o.url}`);
+  } catch {
+    ctx.writeStderr(`wget: bad address '${o.url}'\n`);
+    return 1;
+  }
+  if (u.protocol !== "http:") {
+    ctx.writeStderr("wget: not an http or ftp url: " + o.url + "\n");
+    return 1;
+  }
+  const host = u.hostname;
+  const port = Number(u.port || 80);
+  const network = ctx.runtime?.network;
+  const me = ctx.pod?.config?.pod;
+  let ip = IPV4.test(host) ? host : undefined;
+  if (!ip && (host === "localhost")) ip = "127.0.0.1";
+  if (!ip) {
+    const answer = await network.resolveDns(me, host, "A").catch(() => undefined);
+    ip = answer?.answers?.find((a) => a.type === "A")?.address;
+  }
+  if (!ip) {
+    ctx.writeStderr(`wget: bad address '${host}'\n`);
+    return 1;
+  }
+  const refused = () => {
+    ctx.writeStderr(`wget: can't connect to remote host (${ip}): Connection refused\n`);
+    return 1;
+  };
+  const services = (await ctx.api.corev1.listServiceForAllNamespaces()).items ?? [];
+  const svc = services.find((s) => s.spec?.clusterIP === ip);
+  if (svc && !(svc.spec?.ports ?? []).some((p) => p.port === port)) {
+    // nothing answers on a port the Service does not have: the packets are dropped
+    // (a real wget waits out -T first; the simulated clock may be paused, so the answer is at once)
+    // with -T: "download timed out" after SEC seconds; without: the kernel gives up after about
+    // two minutes (134 s measured) with "Connection timed out"
+    ctx.writeStderr(o.timeout ? "wget: download timed out\n" : `wget: can't connect to remote host (${ip}): Connection timed out\n`);
+    return 1;
+  }
+  let res;
+  try {
+    res = await ctx.fetch(`http://${ip}:${port}${u.pathname}${u.search}`, { headers: { Host: u.host, "User-Agent": "Wget" } });
+  } catch {
+    return refused();
+  }
+  if (!o.quiet) ctx.writeStderr(`Connecting to ${u.host} (${ip}:${port})\n`);
+  if (res.status < 200 || res.status >= 300) {
+    const reason = { 404: "Not Found", 403: "Forbidden", 500: "Internal Server Error", 502: "Bad Gateway", 503: "Service Unavailable" }[res.status] ?? "";
+    ctx.writeStderr(`wget: server returned error: HTTP/1.1 ${res.status} ${reason}\n`);
+    return 1;
+  }
+  const body = res.body ?? "";
+  const bar = (name) => `${name.padEnd(20)} 100% |********************************|${String(body.length).padStart(6)}  0:00:00 ETA\n`;
+  if (o.out === "-") {
+    if (!o.quiet) ctx.writeStderr("writing to stdout\n");
+    ctx.writeStdout(body);
+    if (!o.quiet) ctx.writeStderr(bar("-") + "written to stdout\n");
+    return 0;
+  }
+  const file = o.out ?? (u.pathname.split("/").filter(Boolean).at(-1) || "index.html");
+  if (!o.out && ctx.fs.has(file)) {
+    ctx.writeStderr(`wget: can't open '${file}': File exists\n`);
+    return 1;
+  }
+  ctx.fs.write(file, body);
+  if (!o.quiet) ctx.writeStderr(`saving to '${file}'\n` + bar(file) + `'${file}' saved\n`);
+  return 0;
+}
+
+export class BusyBox extends BaseImage {
+  static imageName = "busybox";
+  static imageVersion = "1.36";
+
+  async exec(ctx, argv) {
+    if (argv[0] === "wget") return busyboxWget(ctx, argv.slice(1));
+    if (argv[0] === "hostname" && argv.length === 1) {
+      ctx.writeStdout(`${ctx.pod?.name ?? ctx.pod?.config?.pod?.metadata?.name ?? ""}\n`);
+      return 0;
+    }
+    return super.exec(ctx, argv);
+  }
+}
+
 export const NGINX_VERSIONS = ["1.25", "1.26", "1.27"];
 
 export function courseImages() {
-  return [...NGINX_VERSIONS.map(nginxImage), StressImage];
+  return [...NGINX_VERSIONS.map(nginxImage), StressImage, BusyBox];
 }

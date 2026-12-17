@@ -136,7 +136,7 @@ test("describe deployment", async () => {
 
 test("expose, get svc, describe svc, apply a directory", async () => {
   assert.equal((await run("kubectl expose deployment web --port=80 --type=NodePort")).stdout, "service/web exposed\n");
-  const r = await run("kubectl get svc -o wide");
+  const r = await run("kubectl get svc web -o wide");
   assert.match(r.stdout, /^NAME +TYPE +CLUSTER-IP +EXTERNAL-IP +PORT\(S\) +AGE +SELECTOR\nweb +NodePort +10\.96\.\d+\.\d+ +<none> +80:3\d{4}\/TCP +\d+s +app=web\n$/);
   assert.equal((await run("kubectl apply -f manifests/")).stdout, "service/web-svc created\n");
   await sim.advance(3000);

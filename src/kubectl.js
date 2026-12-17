@@ -23,13 +23,13 @@ import {
   encodeBase64,
 } from "./resources.js";
 import { headers, rowFor, aggregateEvents } from "./printers.js";
-import { describePod, describeDeployment, describeReplicaSet, describeService, SIM_PREFIX } from "./describe.js";
+import { describePod, describeDeployment, describeReplicaSet, describeService, describeEndpointSlice, SIM_PREFIX } from "./describe.js";
 import { installCompat, advance, containerLog, settle } from "./sim.js";
 import { createMemoryFs } from "./vfs.js";
-import { validate } from "./validate.js";
+import { validate, unknownFields } from "./validate.js";
 import { applyDefaults } from "./defaults.js";
 
-export const VERSION = "0.1.2";
+export const VERSION = "0.1.3";
 const LAST_APPLIED = "kubectl.kubernetes.io/last-applied-configuration";
 const REVISION = "deployment.kubernetes.io/revision";
 const CHANGE_CAUSE = "kubernetes.io/change-cause";
@@ -207,6 +207,8 @@ function toOutput(obj) {
     }
   };
   fixTimes(plain);
+  // every Service read from an API server carries an (empty) load-balancer status
+  if (plain.kind === "Service" && plain.status === undefined) plain.status = { loadBalancer: {} };
   const order = ["apiVersion", "kind", "metadata", "spec", "status"];
   const metaOrder = ["name", "generateName", "namespace", "uid", "resourceVersion", "generation", "creationTimestamp", "deletionTimestamp", "deletionGracePeriodSeconds", "labels", "annotations", "ownerReferences", "finalizers"];
   const sorted = {};
@@ -269,6 +271,7 @@ async function cmdGet(state, args, io) {
   const selector = flags.selector ? parseSelector(flags.selector) : null;
   const groups = [];
   const errors = [];
+  for (const r of reqs) if (r.type.deprecated && !r.fromAll) io.err(r.type.deprecated + "\n");
   for (const r of reqs) {
     const items = [];
     if (r.names) {
@@ -403,6 +406,7 @@ async function describeOne(state, t, obj) {
       .catch(() => []);
     return describeService(obj, slices, events, now(state));
   }
+  if (t.kind === "EndpointSlice") return describeEndpointSlice(obj, events, now(state));
   // Generic describer: metadata and the object as YAML.
   const lines = [`Name:         ${obj.metadata.name}\n`];
   if (t.namespaced) lines.push(`Namespace:    ${obj.metadata.namespace}\n`);
@@ -750,8 +754,15 @@ async function applyOrCreateFiles(state, flags, io, mode) {
       failed = true;
       continue;
     }
+    const unknown = unknownFields(doc.obj);
+    if (unknown.length) {
+      const version = String(doc.obj.apiVersion).split("/").at(-1);
+      io.err(`Error from server (BadRequest): error when creating "${doc.path}": ${t.kind} in version "${version}" cannot be handled as a ${t.kind}: strict decoding error: ${unknown.map((f) => `unknown field "${f}"`).join(", ")}\n`);
+      failed = true;
+      continue;
+    }
     const desired = prepared(doc.obj, t, namespace);
-    const invalid = validate(desired);
+    const invalid = validate(desired) ?? (await nodePortTaken(state, desired));
     if (invalid) {
       io.err(`The ${t.kind} "${name}" is invalid: ${invalid}\n`);
       failed = true;
@@ -818,6 +829,23 @@ async function applyOrCreateFiles(state, flags, io, mode) {
   }
   await letControllersReact();
   return failed ? 1 : 0;
+}
+
+// A node port belongs to one Service in the whole cluster: asking for one that is taken is
+// refused ("provided port is already allocated").
+async function nodePortTaken(state, desired) {
+  if (desired.kind !== "Service") return undefined;
+  const wanted = (desired.spec?.ports ?? []).map((p, i) => [p.nodePort, i]).filter(([n]) => n);
+  if (wanted.length === 0) return undefined;
+  const all = (await state.cluster.api.corev1.listServiceForAllNamespaces({})).items ?? [];
+  const taken = new Set();
+  for (const svc of all) {
+    if (svc.metadata.name === desired.metadata.name && svc.metadata.namespace === desired.metadata.namespace) continue;
+    for (const p of svc.spec?.ports ?? []) if (p.nodePort) taken.add(p.nodePort);
+  }
+  const errs = wanted.filter(([n]) => taken.has(n)).map(([n, i]) => `spec.ports[${i}].nodePort: Invalid value: ${n}: provided port is already allocated`);
+  if (errs.length === 0) return undefined;
+  return errs.length === 1 ? errs[0] : "\n" + errs.map((e) => `* ${e}`).join("\n");
 }
 
 // On a real cluster the scheduler and kubelet act within milliseconds of a
@@ -1142,8 +1170,16 @@ async function cmdExpose(state, args, io) {
     },
     "kubectl expose",
   );
+  if (positional.length === 1 && !positional[0].includes("/")) {
+    typeOrThrow(positional[0]);
+    throw new CmdError("resource(s) were provided, but no name was specified");
+  }
   const { t, name } = singleTarget(positional, "expose");
   const namespace = ns(state, flags);
+  // --port is read as an integer before anything is looked up (strconv.Atoi's own words)
+  for (const p of flags.port ? flags.port.split(",") : []) {
+    if (!/^[+-]?\d+$/.test(p)) throw new CmdError(`strconv.Atoi: parsing "${p}": invalid syntax`);
+  }
   const obj = await readOrNotFound(state, t, namespace, name);
   let selector;
   if (flags.selector) selector = Object.fromEntries(flags.selector.split(",").map((kv) => kv.split("=")));
@@ -1166,7 +1202,7 @@ async function cmdExpose(state, args, io) {
   } else if (containerPorts.length) {
     ports = containerPorts.map((p, i) => ({ ...(containerPorts.length > 1 ? { name: `port-${i + 1}` } : {}), port: p.containerPort, protocol: p.protocol ?? protocol, targetPort: flags["target-port"] ? Number(flags["target-port"]) : p.containerPort }));
   } else {
-    throw new CmdError("couldn't find port via --port flag or introspection\nSee 'kubectl expose -h' for help and examples");
+    throw new CmdError("couldn't find port via --port flag or introspection");
   }
   const svcName = flags.name ?? name;
   const svc = {
@@ -1176,20 +1212,22 @@ async function cmdExpose(state, args, io) {
     spec: { ports, selector: { ...selector }, ...(flags.type ? { type: flags.type } : {}) },
     status: { loadBalancer: {} },
   };
-  if (flags.type && !["ClusterIP", "NodePort", "LoadBalancer"].includes(flags.type)) throw new CmdError(`invalid service type "${flags.type}"`);
   if (flags["dry-run"] && flags["dry-run"] !== "none") {
     dryRunPrint(state, flags, io, findType("services"), svc);
     return 0;
   }
-  if (svc.metadata.namespace === undefined) svc.metadata.namespace = namespace;
-  delete svc.status;
+  // the API server's turn: defaults, then validation (an unknown --type is its error, not kubectl's)
+  const desired = prepared(svc, findType("services"), namespace);
+  const invalid = validate(desired);
+  if (invalid) throw new InvalidError(`The Service "${svcName}" is invalid: ${invalid}`);
   try {
     await state.cluster.api.corev1.readNamespacedService({ namespace, name: svcName });
     throw new ServerError("AlreadyExists", `services "${svcName}" already exists`);
   } catch (e) {
     if (!isNotFound(e)) throw e;
   }
-  await state.cluster.api.corev1.createNamespacedService({ namespace, body: svc });
+  await state.cluster.api.corev1.createNamespacedService({ namespace, body: desired });
+  await letControllersReact();
   io.out(`service/${svcName} exposed\n`);
   return 0;
 }
@@ -1239,7 +1277,7 @@ async function cmdDelete(state, args, io) {
   if (flags.filename.length) {
     for (const doc of await readManifests(state, flags.filename)) {
       const c = checkObject(state, doc, flags);
-      targets.push({ t: c.t, name: c.name, namespace: c.namespace });
+      targets.push({ t: c.t, name: c.name, namespace: c.namespace, path: doc.path });
     }
   } else {
     const reqs = resourceArgs(positional);
@@ -1269,7 +1307,7 @@ async function cmdDelete(state, args, io) {
     io.err("Warning: Immediate deletion does not wait for confirmation that the running resource has been terminated. The resource may continue to run on the cluster indefinitely.\n");
   }
   const deleted = [];
-  for (const { t, name, namespace: n } of targets) {
+  for (const { t, name, namespace: n, path } of targets) {
     try {
       const uid = (await t.read(state.cluster, n, name).catch(() => null))?.metadata?.uid;
       await t.del(state.cluster, n, name);
@@ -1280,7 +1318,7 @@ async function cmdDelete(state, args, io) {
     } catch (e) {
       if (!isNotFound(e)) throw e;
       if (!flags["ignore-not-found"]) {
-        io.err(`Error from server (NotFound): ${qualifiedResource(t)} "${name}" not found\n`);
+        io.err(`Error from server (NotFound): ${path ? `error when deleting "${path}": ` : ""}${qualifiedResource(t)} "${name}" not found\n`);
         failed = true;
       }
     }
@@ -1483,7 +1521,7 @@ async function cmdRollout(state, args, io) {
 async function cmdExec(state, args, io) {
   const { flags, positional, dashArgs } = parseFlags(
     args,
-    { ...NS_FLAGS, container: { short: "c", type: "string" }, stdin: { short: "i", type: "bool" }, tty: { short: "t", type: "bool" } },
+    { ...NS_FLAGS, container: { short: "c", type: "string" }, stdin: { short: "i", type: "bool" }, tty: { short: "t", type: "bool" }, quiet: { short: "q", type: "bool" } },
     "kubectl exec",
   );
   if (!dashArgs || dashArgs.length === 0) throw new CmdError("you must specify at least one command for the container");

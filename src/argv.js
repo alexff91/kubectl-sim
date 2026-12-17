@@ -98,7 +98,7 @@ export function parseFlags(args, spec, commandPath) {
       while (j < a.length) {
         const ch = a[j];
         const name = byShort[ch];
-        if (!name) throw new UsageError(`unknown shorthand flag: '${ch}' in ${a}\nSee '${commandPath} --help' for usage.`);
+        if (!name) throw new UsageError(`unknown shorthand flag: '${ch}' in -${a.slice(j)}\nSee '${commandPath} --help' for usage.`);
         const def = spec[name];
         if (def.type === "bool") {
           if (a[j + 1] === "=") {

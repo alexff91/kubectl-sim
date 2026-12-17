@@ -14,7 +14,7 @@
 
 import { Cluster } from "@ngrok/webernetes";
 import { isOOMKilled } from "./oom.js";
-import { courseImages } from "./images.js";
+import { courseImages, noteCaller } from "./images.js";
 import { createMemoryFs } from "./vfs.js";
 
 const installed = new WeakSet();
@@ -78,6 +78,23 @@ export function installCompat(cluster) {
   if (installed.has(cluster)) return;
   installed.add(cluster);
   const archive = archiveFor(cluster);
+  // The caller's address of every request, for nginx's access log (see images.js).
+  const network = cluster.network;
+  network?.on?.("request", (ev) => {
+    const id = ev.request?.header?.["X-Webernetes-Request-Id"]?.[0];
+    const origin = ev.chain?.[0];
+    if (id === undefined || !origin) return;
+    const res = origin.resource;
+    let ip;
+    if (origin.type === "pod") {
+      const uid = res?.metadata?.uid;
+      for (const sb of network.podsBySandboxId?.values?.() ?? []) if (sb.uid === uid) ip = sb.ip;
+      ip ??= res?.status?.podIP;
+    } else if (origin.type === "node") {
+      ip = (res?.status?.addresses ?? []).find((a) => a.type === "InternalIP")?.address;
+    }
+    if (ip) noteCaller(network, id, ip);
+  });
   for (const server of cluster.servers) {
     const rt = server.runtime;
 
@@ -185,6 +202,53 @@ function resolveConfigEnv(cluster, pod, container, envs) {
   return [order.map((name) => ({ name, value: values.get(name) })), undefined];
 }
 
+// Every cluster has a Service named kubernetes in default: the API server, the first address of
+// the Service range, port 443, no selector, with one EndpointSlice the API server writes itself
+// (k3s v1.34.1: `kubernetes ClusterIP 10.43.0.1 <none> 443/TCP`, slice `kubernetes IPv4 6443 <node>`).
+// Webernetes does not make it, so it is made here, before anything else takes the first address.
+export async function createKubernetesService(cluster) {
+  const api = cluster.api;
+  try {
+    await api.corev1.readNamespacedService({ namespace: "default", name: "kubernetes" });
+    return;
+  } catch {
+    // not there yet
+  }
+  // Names and addresses in this cluster come from one seeded generator, and the first pod of
+  // `create deployment web` must keep the name it had before this Service existed. So these two
+  // objects bring their own uids and draw nothing from the generator (putting the generator back
+  // afterwards is not an option: it would hand the same uid to the next object).
+  await makeKubernetesService(cluster, api);
+}
+
+async function makeKubernetesService(cluster, api) {
+  await api.corev1.createNamespacedService({
+    namespace: "default",
+    body: {
+      apiVersion: "v1",
+      kind: "Service",
+      metadata: { name: "kubernetes", namespace: "default", uid: "kubernetes00000000000svc", labels: { component: "apiserver", provider: "kubernetes" } },
+      spec: { type: "ClusterIP", ports: [{ name: "https", port: 443, protocol: "TCP", targetPort: 6443 }], sessionAffinity: "None", internalTrafficPolicy: "Cluster", ipFamilies: ["IPv4"], ipFamilyPolicy: "SingleStack" },
+    },
+  });
+  const nodes = (await api.corev1.listNode({})).items ?? [];
+  const nodeIp = (nodes[0]?.status?.addresses ?? []).find((a) => a.type === "InternalIP")?.address;
+  if (!nodeIp) return;
+  await api.discoveryv1
+    .createNamespacedEndpointSlice({
+      namespace: "default",
+      body: {
+        apiVersion: "discovery.k8s.io/v1",
+        kind: "EndpointSlice",
+        metadata: { name: "kubernetes", namespace: "default", uid: "kubernetes0000000slice", labels: { "kubernetes.io/service-name": "kubernetes" } },
+        addressType: "IPv4",
+        endpoints: [{ addresses: [nodeIp], conditions: { ready: true } }],
+        ports: [{ name: "https", port: 6443, protocol: "TCP" }],
+      },
+    })
+    .catch(() => {});
+}
+
 // Creates a cluster ready for kubectl: course images registered, the
 // compatibility layer installed, booted. With `paused: true` (default) time
 // only moves when you call `advance(ms)`, which makes tests and lessons
@@ -215,6 +279,7 @@ export async function createSimulation(options = {}) {
   } else {
     await cluster.init();
   }
+  await createKubernetesService(cluster);
   const fs = createMemoryFs(files);
   const { createKubectl } = await import("./kubectl.js");
   const kubectl = createKubectl(cluster, { fs });

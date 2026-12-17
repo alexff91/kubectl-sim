@@ -399,10 +399,14 @@ export function describeService(svc, slices, events, now) {
   w.write(0, `Namespace:\t${svc.metadata.namespace}\n`);
   printLabelsMultiline(w, "Labels", svc.metadata.labels);
   printAnnotationsMultiline(w, "Annotations", svc.metadata.annotations);
-  w.write(0, `Selector:\t${formatLabels(spec.selector) === "<none>" ? "" : formatLabels(spec.selector)}\n`);
-  w.write(0, `Type:\t${spec.type ?? "ClusterIP"}\n`);
-  if (spec.ipFamilyPolicy) w.write(0, `IP Family Policy:\t${spec.ipFamilyPolicy}\n`);
-  w.write(0, `IP Families:\t${(spec.ipFamilies ?? []).length ? spec.ipFamilies.join(",") : "<none>"}\n`);
+  // a Service without a selector (kubernetes itself) prints <none> (k3s v1.34.1, 17 Dec 2026)
+  w.write(0, `Selector:\t${formatLabels(spec.selector)}\n`);
+  const type = spec.type ?? "ClusterIP";
+  w.write(0, `Type:\t${type}\n`);
+  // The API server fills these in on every Service; Webernetes does not, so the defaults are
+  // printed when the object has none.
+  w.write(0, `IP Family Policy:\t${spec.ipFamilyPolicy ?? "SingleStack"}\n`);
+  w.write(0, `IP Families:\t${(spec.ipFamilies ?? []).length ? spec.ipFamilies.join(",") : "IPv4"}\n`);
   w.write(0, `IP:\t${spec.clusterIP ?? ""}\n`);
   const ips = spec.clusterIPs ?? (spec.clusterIP ? [spec.clusterIP] : []);
   w.write(0, `IPs:\t${ips.length ? ips.join(",") : "<none>"}\n`);
@@ -416,8 +420,40 @@ export function describeService(svc, slices, events, now) {
     w.write(0, `Endpoints:\t${formatEndpoints(slices, p)}\n`);
   }
   w.write(0, `Session Affinity:\t${spec.sessionAffinity ?? "None"}\n`);
-  if (spec.externalTrafficPolicy) w.write(0, `External Traffic Policy:\t${spec.externalTrafficPolicy}\n`);
-  if (spec.internalTrafficPolicy) w.write(0, `Internal Traffic Policy:\t${spec.internalTrafficPolicy}\n`);
+  if (type === "NodePort" || type === "LoadBalancer") w.write(0, `External Traffic Policy:\t${spec.externalTrafficPolicy ?? "Cluster"}\n`);
+  w.write(0, `Internal Traffic Policy:\t${spec.internalTrafficPolicy ?? "Cluster"}\n`);
+  describeEvents(events, w, now);
+  return w.toString();
+}
+
+// describeEndpointSliceV1.
+export function describeEndpointSlice(s, events, now) {
+  const w = new PrefixWriter();
+  w.write(0, `Name:\t${s.metadata.name}\n`);
+  w.write(0, `Namespace:\t${s.metadata.namespace}\n`);
+  printLabelsMultiline(w, "Labels", s.metadata.labels);
+  printAnnotationsMultiline(w, "Annotations", s.metadata.annotations);
+  w.write(0, `AddressType:\t${s.addressType ?? "IPv4"}\n`);
+  if ((s.ports ?? []).length === 0) w.write(0, "Ports: <unset>\n");
+  else {
+    w.write(0, "Ports:\n");
+    w.write(1, "Name\tPort\tProtocol\n");
+    w.write(1, "----\t----\t--------\n");
+    for (const p of s.ports) w.write(1, `${p.name || "<unset>"}\t${p.port ?? "<unset>"}\t${p.protocol ?? "TCP"}\n`);
+  }
+  if ((s.endpoints ?? []).length === 0) w.write(0, "Endpoints: <none>\n");
+  else {
+    w.write(0, "Endpoints:\n");
+    for (const e of s.endpoints) {
+      w.write(1, `- Addresses:\t${(e.addresses ?? []).join(",") || "<unset>"}\n`);
+      w.write(2, "Conditions:\n");
+      w.write(3, `Ready:\t${e.conditions?.ready === undefined ? "<unset>" : e.conditions.ready}\n`);
+      w.write(2, `Hostname:\t${e.hostname || "<unset>"}\n`);
+      if (e.targetRef) w.write(2, `TargetRef:\t${e.targetRef.kind}/${e.targetRef.name}\n`);
+      w.write(2, `NodeName:\t${e.nodeName || "<unset>"}\n`);
+      w.write(2, `Zone:\t${e.zone || "<unset>"}\n`);
+    }
+  }
   describeEvents(events, w, now);
   return w.toString();
 }

@@ -28,6 +28,8 @@ export const COLUMNS = {
     base: ["NAME", "TYPE", "CLUSTER-IP", "EXTERNAL-IP", "PORT(S)", "AGE"],
     wide: ["SELECTOR"],
   },
+  EndpointSlice: { base: ["NAME", "ADDRESSTYPE", "PORTS", "ENDPOINTS", "AGE"], wide: [] },
+  Endpoints: { base: ["NAME", "ENDPOINTS", "AGE"], wide: [] },
   Namespace: { base: ["NAME", "STATUS", "AGE"], wide: [] },
   Node: {
     base: ["NAME", "STATUS", "ROLES", "AGE", "VERSION"],
@@ -158,6 +160,23 @@ function serviceRow(svc, wide, now) {
   return row;
 }
 
+// printEndpointSlice, formatDiscoveryPorts, formatDiscoveryEndpoints: every address, ready or not,
+// up to three and then "+ N more..."; an empty slice prints <unset> twice.
+const more = (list, max = 3) => (list.length > max ? `${list.slice(0, max).join(",")} + ${list.length - max} more...` : list.join(","));
+
+function endpointSliceRow(s, now) {
+  const addresses = (s.endpoints ?? []).flatMap((e) => e.addresses ?? []);
+  const ports = addresses.length ? (s.ports ?? []).map((p) => String(p.port ?? "<unset>")) : [];
+  return [s.metadata.name, s.addressType ?? "IPv4", ports.length ? more(ports) : "<unset>", addresses.length ? more(addresses) : "<unset>", since(s.metadata.creationTimestamp, now)];
+}
+
+// printEndpoints / formatEndpoints: "ip:port" pairs, three at most.
+function endpointsRow(e, now) {
+  const list = [];
+  for (const ss of e.subsets ?? []) for (const p of ss.ports ?? []) for (const a of ss.addresses ?? []) list.push(`${a.ip}:${p.port}`);
+  return [e.metadata.name, list.length ? more(list) : "<none>", since(e.metadata.creationTimestamp, now)];
+}
+
 function nodeRoles(node) {
   const roles = new Set();
   for (const [k, v] of Object.entries(node.metadata?.labels ?? {})) {
@@ -212,6 +231,10 @@ export function rowFor(obj, wide, now) {
       return replicaSetRow(obj, wide, now);
     case "Service":
       return serviceRow(obj, wide, now);
+    case "EndpointSlice":
+      return endpointSliceRow(obj, now);
+    case "Endpoints":
+      return endpointsRow(obj, now);
     case "Namespace":
       return [obj.metadata.name, obj.status?.phase ?? "", since(obj.metadata.creationTimestamp, now)];
     case "Node":

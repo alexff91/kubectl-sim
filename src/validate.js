@@ -42,11 +42,58 @@ function podSpecErrors(spec, path) {
   return errs;
 }
 
-// Returns the text after `The <Kind> "<name>" is invalid: `, or undefined.
+const DNS1035_LABEL = /^[a-z]([-a-z0-9]*[a-z0-9])?$/;
+export const SERVICE_TYPES = ["ClusterIP", "ExternalName", "LoadBalancer", "NodePort"];
+// The fields of a Service's spec, for the API server's strict decoding ("unknown field").
+export const SERVICE_SPEC_FIELDS = ["allocateLoadBalancerNodePorts", "clusterIP", "clusterIPs", "externalIPs", "externalName", "externalTrafficPolicy", "healthCheckNodePort", "internalTrafficPolicy", "ipFamilies", "ipFamilyPolicy", "loadBalancerClass", "loadBalancerIP", "loadBalancerSourceRanges", "ports", "publishNotReadyAddresses", "selector", "sessionAffinity", "sessionAffinityConfig", "trafficDistribution", "type"];
+const SERVICE_PORT_FIELDS = ["appProtocol", "name", "nodePort", "port", "protocol", "targetPort"];
+
+// The API server decodes strictly: a field it does not know is a BadRequest, before any
+// validation. Returns the unknown fields of a Service, as "spec.selektor".
+export function unknownFields(obj) {
+  const out = [];
+  if (obj?.kind !== "Service" || !obj.spec || typeof obj.spec !== "object") return out;
+  for (const k of Object.keys(obj.spec)) if (!SERVICE_SPEC_FIELDS.includes(k)) out.push(`spec.${k}`);
+  (Array.isArray(obj.spec.ports) ? obj.spec.ports : []).forEach((p, i) => {
+    for (const k of Object.keys(p ?? {})) if (!SERVICE_PORT_FIELDS.includes(k)) out.push(`spec.ports[${i}].${k}`);
+  });
+  return out;
+}
+
+function serviceErrors(obj) {
+  const errs = [];
+  const spec = obj.spec ?? {};
+  const type = spec.type ?? "ClusterIP";
+  if (!SERVICE_TYPES.includes(type)) {
+    // ValidateService returns at once on a type it does not know
+    return [`spec.type: Unsupported value: "${type}": supported values: ${SERVICE_TYPES.map((t) => `"${t}"`).join(", ")}`];
+  }
+  const ports = spec.ports ?? [];
+  if (ports.length === 0 && spec.clusterIP !== "None" && type !== "ExternalName") errs.push("spec.ports: Required value");
+  const inRange = (n) => Number.isInteger(n) && n >= 1 && n <= 65535;
+  ports.forEach((p, i) => {
+    if (!inRange(p.port)) errs.push(`spec.ports[${i}].port: Invalid value: ${p.port ?? 0}: must be between 1 and 65535, inclusive`);
+    if (typeof p.targetPort === "number" && !inRange(p.targetPort)) errs.push(`spec.ports[${i}].targetPort: Invalid value: ${p.targetPort}: must be between 1 and 65535, inclusive`);
+    if (p.nodePort !== undefined && p.nodePort !== 0) {
+      if (type === "ClusterIP") errs.push(`spec.ports[${i}].nodePort: Forbidden: may not be used when \`type\` is 'ClusterIP'`);
+      else if (!(Number.isInteger(p.nodePort) && p.nodePort >= 30000 && p.nodePort <= 32767)) {
+        errs.push(`spec.ports[${i}].nodePort: Invalid value: ${p.nodePort}: provided port is not in the valid range. The range of valid ports is 30000-32767`);
+      }
+    }
+  });
+  return errs;
+}
+
+// Returns the text after `The <Kind> "<name>" is invalid: `, or undefined. One cause is printed
+// on the same line, several as a list of "* cause" lines (kubectl v1.34, k3s 17 Dec 2026).
 export function validate(obj) {
   const errs = [];
   const name = obj.metadata?.name ?? "";
-  if (name && !DNS1123.test(name)) {
+  if (obj.kind === "Service") {
+    if (name && !DNS1035_LABEL.test(name)) {
+      errs.push(`metadata.name: Invalid value: "${name}": a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')`);
+    }
+  } else if (name && !DNS1123.test(name)) {
     errs.push(`metadata.name: Invalid value: "${name}": a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')`);
   }
   if (obj.kind === "Deployment" || obj.kind === "ReplicaSet") {
@@ -64,14 +111,8 @@ export function validate(obj) {
     errs.push(...podSpecErrors(spec.template?.spec, "spec.template.spec"));
   }
   if (obj.kind === "Pod") errs.push(...podSpecErrors(obj.spec, "spec"));
-  if (obj.kind === "Service") {
-    const ports = obj.spec?.ports ?? [];
-    if (ports.length === 0 && obj.spec?.clusterIP !== "None") errs.push("spec.ports: Required value");
-    ports.forEach((p, i) => {
-      if (!(p.port >= 1 && p.port <= 65535)) errs.push(`spec.ports[${i}].port: Invalid value: ${p.port ?? 0}: must be between 1 and 65535, inclusive`);
-    });
-  }
+  if (obj.kind === "Service") errs.push(...serviceErrors(obj));
   if (errs.length === 0) return undefined;
   if (errs.length === 1) return errs[0];
-  return "[" + errs.join(", ") + "]";
+  return "\n" + errs.map((e) => `* ${e}`).join("\n");
 }

@@ -55,6 +55,10 @@ export function applyDefaults(obj) {
       if (obj.spec) {
         obj.spec.type ??= "ClusterIP";
         obj.spec.sessionAffinity ??= "None";
+        obj.spec.internalTrafficPolicy ??= "Cluster";
+        obj.spec.ipFamilies ??= ["IPv4"];
+        obj.spec.ipFamilyPolicy ??= "SingleStack";
+        if (obj.spec.type === "NodePort" || obj.spec.type === "LoadBalancer") obj.spec.externalTrafficPolicy ??= "Cluster";
         for (const p of obj.spec.ports ?? []) {
           p.protocol ??= "TCP";
           p.targetPort ??= p.port;

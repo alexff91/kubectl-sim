@@ -129,6 +129,65 @@ export function realEvent(e) {
   return m === msg ? e : { ...e, message: m };
 }
 
+// Webernetes keeps one EndpointSlice per Service, named "<service>-simulator", without a creation
+// time. The endpointslice controller of a real cluster names it "<service>-" plus five random
+// characters (generateName) and creates it with the Service, so that is how it is shown: the
+// suffix is drawn from the slice's uid with apimachinery's alphabet, the age is the Service's.
+const RAW_NAME = Symbol("raw name");
+const SUFFIX_ALPHABET = "bcdfghjklmnpqrstvwxz2456789";
+function sliceSuffix(uid) {
+  let h = 2166136261;
+  let out = "";
+  for (let i = 0; i < 5; i++) {
+    for (const ch of String(uid) + i) h = Math.imul(h ^ ch.charCodeAt(0), 16777619) >>> 0;
+    out += SUFFIX_ALPHABET[h % SUFFIX_ALPHABET.length];
+  }
+  return out;
+}
+
+async function sliceViews(c, ns) {
+  const slices = (ns ? await c.api.discoveryv1.listNamespacedEndpointSlice({ namespace: ns }) : await c.api.discoveryv1.listEndpointSliceForAllNamespaces({})).items ?? [];
+  const services = (ns ? await core(c).listNamespacedService({ namespace: ns }) : await core(c).listServiceForAllNamespaces({})).items ?? [];
+  return slices.map((s) => {
+    const svcName = s.metadata?.labels?.["kubernetes.io/service-name"];
+    const raw = s.metadata?.name ?? "";
+    if (!svcName || raw !== `${svcName}-simulator`) return s;
+    const svc = services.find((x) => x.metadata.name === svcName && x.metadata.namespace === s.metadata.namespace);
+    const view = {
+      ...s,
+      metadata: { ...s.metadata, name: `${svcName}-${sliceSuffix(s.metadata.uid)}`, generateName: `${svcName}-`, creationTimestamp: s.metadata.creationTimestamp ?? svc?.metadata?.creationTimestamp },
+    };
+    Object.defineProperty(view, RAW_NAME, { value: raw, enumerable: false });
+    return view;
+  });
+}
+
+const ipKey = (ip) => String(ip).split(".").map((n) => n.padStart(3, "0")).join(".");
+
+async function endpointsObjects(c, ns) {
+  const services = (ns ? await core(c).listNamespacedService({ namespace: ns }) : await core(c).listServiceForAllNamespaces({})).items ?? [];
+  const slices = (ns ? await c.api.discoveryv1.listNamespacedEndpointSlice({ namespace: ns }) : await c.api.discoveryv1.listEndpointSliceForAllNamespaces({})).items ?? [];
+  const out = [];
+  for (const svc of services) {
+    const mine = slices.filter((s) => s.metadata?.namespace === svc.metadata.namespace && s.metadata?.labels?.["kubernetes.io/service-name"] === svc.metadata.name);
+    if (mine.length === 0 && !svc.spec?.selector) continue;
+    const subsets = [];
+    for (const s of mine) {
+      const addresses = (s.endpoints ?? []).filter((e) => e.conditions?.ready !== false).map((e) => ({ ip: e.addresses[0], ...(e.nodeName ? { nodeName: e.nodeName } : {}), ...(e.targetRef ? { targetRef: e.targetRef } : {}) }));
+      if (addresses.length === 0) continue;
+      addresses.sort((a, b) => (ipKey(a.ip) < ipKey(b.ip) ? -1 : 1));
+      subsets.push({ addresses, ports: (s.ports ?? []).map((p) => ({ ...(p.name ? { name: p.name } : {}), port: p.port, protocol: p.protocol ?? "TCP" })) });
+    }
+    out.push({
+      apiVersion: "v1",
+      kind: "Endpoints",
+      metadata: { name: svc.metadata.name, namespace: svc.metadata.namespace, creationTimestamp: svc.metadata.creationTimestamp, ...(svc.metadata.labels ? { labels: { ...svc.metadata.labels } } : {}) },
+      ...(subsets.length ? { subsets } : {}),
+    });
+  }
+  return out;
+}
+
 export const TYPES = [
   {
     resource: "pods",
@@ -153,6 +212,47 @@ export const TYPES = [
     list: (c, ns) => (ns ? core(c).listNamespacedService({ namespace: ns }) : core(c).listServiceForAllNamespaces({})),
     read: (c, ns, name) => core(c).readNamespacedService({ namespace: ns, name }),
     del: (c, ns, name) => core(c).deleteNamespacedService({ namespace: ns, name }),
+  },
+  {
+    resource: "endpointslices",
+    singular: "endpointslice",
+    short: [],
+    kind: "EndpointSlice",
+    apiVersion: "discovery.k8s.io/v1",
+    group: "discovery.k8s.io",
+    namespaced: true,
+    list: async (c, ns) => ({ items: await sliceViews(c, ns) }),
+    read: async (c, ns, name) => {
+      const found = (await sliceViews(c, ns)).find((x) => x.metadata.name === name);
+      if (!found) throw Object.assign(new Error(`endpointslices.discovery.k8s.io "${name}" not found`), { code: 404, body: { kind: "Status", reason: "NotFound", code: 404, message: `endpointslices.discovery.k8s.io "${name}" not found` } });
+      return found;
+    },
+    del: async (c, ns, name) => {
+      const found = (await sliceViews(c, ns)).find((x) => x.metadata.name === name);
+      return c.api.discoveryv1.deleteNamespacedEndpointSlice({ namespace: ns, name: found?.[RAW_NAME] ?? name });
+    },
+  },
+  {
+    // v1 Endpoints, deprecated in v1.33: Webernetes keeps only EndpointSlices, so an Endpoints
+    // object is put together from a Service's slices the way the endpoints controller would
+    // (ready addresses, sorted by IP). Read-only.
+    resource: "endpoints",
+    singular: "endpoints",
+    short: ["ep"],
+    kind: "Endpoints",
+    apiVersion: "v1",
+    group: "",
+    namespaced: true,
+    deprecated: "Warning: v1 Endpoints is deprecated in v1.33+; use discovery.k8s.io/v1 EndpointSlice",
+    list: async (c, ns) => ({ items: await endpointsObjects(c, ns) }),
+    read: async (c, ns, name) => {
+      const found = (await endpointsObjects(c, ns)).find((e) => e.metadata.name === name);
+      if (!found) throw Object.assign(new Error(`endpoints "${name}" not found`), { code: 404, body: { kind: "Status", reason: "NotFound", code: 404, message: `endpoints "${name}" not found` } });
+      return found;
+    },
+    del: async () => {
+      throw new Error("kubectl-sim: Endpoints are read-only here; delete the Service");
+    },
   },
   {
     resource: "deployments",

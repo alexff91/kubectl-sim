@@ -138,8 +138,8 @@ Prefix `kubectl` or `k` is optional. Every command takes `-n/--namespace`.
 
 | Command | Flags and forms |
 |---|---|
-| `get` | pods/po, deployments/deploy, replicasets/rs, services/svc, configmaps/cm, secrets, namespaces/ns, nodes/no, events/ev, `all`; several types at once (`get deploy,svc`), `TYPE/NAME`; `-A`, `-l`, `-o wide\|yaml\|json\|name`, `--show-labels`, `--no-headers`, `--sort-by`, `--ignore-not-found` |
-| `describe` | pod, deployment, service with the real layout; other kinds with a generic one; `-l`, `-A` |
+| `get` | pods/po, deployments/deploy, replicasets/rs, services/svc, endpointslices, endpoints/ep, configmaps/cm, secrets, namespaces/ns, nodes/no, events/ev, `all`; several types at once (`get deploy,svc`), `TYPE/NAME`; `-A`, `-l`, `-o wide\|yaml\|json\|name`, `--show-labels`, `--no-headers`, `--sort-by`, `--ignore-not-found` |
+| `describe` | pod, deployment, replicaset, service, endpointslice with the real layout; other kinds with a generic one; `-l`, `-A` |
 | `logs` | `POD`, `deploy/NAME`, `-c`, `-p/--previous`, `--tail`, `--timestamps` |
 | `apply` | `-f FILE`, `-f DIR` (with `-R`), multi-document YAML or JSON, `List`; `--dry-run=client`, `-o yaml\|json\|name`; created / configured / unchanged |
 | `create` | `-f FILE`; `deployment NAME --image --replicas --port`; `namespace`; `configmap NAME --from-literal --from-file`; `secret generic NAME --from-literal --from-file`; `--dry-run=client -o yaml` |
@@ -171,6 +171,15 @@ own (`busybox:1.36`, `hashicorp/http-echo:1.0`, `crccheck/hello-world:1.0`,
   do. `kubectl exec` answers `nginx -v` and `cat /etc/hostname` (the pod name);
   other commands fail as a missing executable. A stopped nginx exits 0
   (`Completed`), as the real image does.
+  The page on `/` is the official image's, byte for byte (615 bytes); any other path is its
+  404. The access log names the caller's address and user agent.
+- `busybox:1.36` — replaces Webernetes's own with a `wget` that answers like BusyBox v1.36.1
+  inside a pod: `-q`, `-O FILE` / `-O-`, `-T SEC`; the name goes through the cluster DNS
+  (`web`, `web.default`, `web.default.svc.cluster.local`). Three failures, three lines:
+  `wget: bad address 'x'` (no such Service), `wget: can't connect to remote host (IP):
+  Connection refused` (no ready pod behind the Service, or nothing listens on `targetPort`),
+  `wget: download timed out` (a port the Service does not have). A name the cluster does not
+  know is never fetched from the real network.
 - `polinux/stress` — the image the Kubernetes documentation uses in
   [Assign Memory Resources](https://kubernetes.io/docs/tasks/configure-pod-container/assign-memory-resource/).
   `stress --vm 1 --vm-bytes 250M` under a `100Mi` limit is killed: exit code 137,
@@ -231,7 +240,7 @@ Known differences:
 - The `last-applied-configuration` annotation is stored, hidden from `describe`
   and `-o yaml` output.
 - Node `VERSION` and a few node fields are empty; Webernetes does not model them.
-- There is no `kubernetes` Service in `default`, and Service IPs start at `10.96.0.1`.
+- Service IPs start at `10.96.0.1` (the Service `kubernetes`) and go up by one.
 - `-o json` keeps object field order close to the Go structs, not exact.
 
 Compared with a real k3s v1.34.1 cluster on the Pods level of the course
@@ -292,7 +301,38 @@ What still differs:
   k3s, asked within the same second, still said 0.
 - During a rolling update the new ReplicaSet's `CURRENT` runs ahead of k3s's by
   one pod at the first instant.
-- `get all` lists no `service/kubernetes` (see above).
+
+Compared with the same k3s v1.34.1 on the Services level (`test/capture-k3s-l3.test.js`,
+captured 17 Dec 2026, 168 commands). Fixed in 0.1.3 to match it: the Service `kubernetes`
+(443/TCP, no selector) and its EndpointSlice exist in every cluster; `get endpointslices` and
+`describe endpointslice`, slices named `web-<five characters>`; `get endpoints` with v1.33's
+deprecation warning; `describe svc` with `IP Family Policy`, `IP Families` and the traffic
+policies, an empty `Endpoints:` for a Service nobody is behind; `-o yaml` of a Service with the
+API server's defaults and `status.loadBalancer`; `expose` without a port, with a `--port` that is
+not a number, with an unknown `--type`; the API server's refusals (ports and node ports out of
+range, a node port already allocated or given to a ClusterIP Service, an unknown field, a name
+that is not a DNS-1035 label), several causes as a `* ` list; `delete -f` of something already
+gone; the rest of a shorthand cluster in `unknown shorthand flag: 'O' in -O-`; nginx's real
+615-byte welcome page, its 404, and the caller's address and user agent in its access log.
+`busybox:1.36` has its own `wget` (see Course images). What still differs:
+
+- Addresses and ports are handed out in order: Services get `10.96.0.2`, `10.96.0.3`, …
+  (k3s: random inside `10.43.0.0/16`), node ports start at `30000` (real: random in
+  30000–32767). Pod addresses are `10.0.<node>.<n>`.
+- Requests to a Service go to its pods in turn; kube-proxy picks at random.
+- An EndpointSlice has no `endpoints.kubernetes.io/last-change-trigger-time` annotation and
+  no `generation`; its age is its Service's.
+- `get endpoints` prints the warning on stderr and the table on stdout, as kubectl does; which
+  comes first on a terminal is not modelled.
+- After `delete svc kubernetes` (or `--all`) a real API server makes the Service again within
+  ten seconds; here it stays deleted.
+- A Service with a named `targetPort` no container declares lists no endpoints; k3s listed
+  the pod addresses without a port.
+- `kubectl create service …` and `kubectl run --rm -i` are not there. Inside a busybox pod
+  there is no `nslookup` and no `/etc/resolv.conf`; `env` prints the Service variables in
+  another order and without `PATH`, `HOSTNAME` and `HOME`; `sh -c` does not do pipes.
+- `wget -T 3` to a port the Service does not have answers `download timed out` at once, not
+  after three seconds; without `-T` it answers `Connection timed out` at once (134 s on k3s).
 
 ### Compatibility layer
 
