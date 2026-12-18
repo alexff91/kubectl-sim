@@ -82,6 +82,56 @@ function nowMs(ctx) {
 // official image tag resolves to: `nginx -v` in nginx:1.25 says 1.25.5.
 export const NGINX_RELEASES = { "1.25": "1.25.5", "1.26": "1.26.3", "1.27": "1.27.5" };
 
+// The ENV lines of an image, as `env` prints them inside a pod after PATH and HOSTNAME
+// (nginx:1.25 on k3s v1.34.1, 18 Dec 2026). busybox sets none.
+const IMAGE_ENV = {
+  "nginx:1.25": [["NGINX_VERSION", "1.25.5"], ["NJS_VERSION", "0.8.4"], ["NJS_RELEASE", "3~bookworm"], ["PKG_RELEASE", "1~bookworm"]],
+  "nginx:1.26": [["NGINX_VERSION", "1.26.3"], ["NJS_VERSION", "0.8.9"], ["NJS_RELEASE", "1~bookworm"], ["PKG_RELEASE", "1~bookworm"], ["DYNPKG_RELEASE", "2~bookworm"]],
+  "nginx:1.27": [["NGINX_VERSION", "1.27.5"], ["NJS_VERSION", "0.8.10"], ["NJS_RELEASE", "1~bookworm"], ["PKG_RELEASE", "1~bookworm"], ["DYNPKG_RELEASE", "1~bookworm"]],
+};
+export function imageEnv(image) {
+  const ref = String(image ?? "").replace(/^docker\.io\/(library\/)?/, "");
+  return IMAGE_ENV[ref] ?? [];
+}
+
+// `echo` and `sh -c` with $NAME, for looking at a container's environment:
+//   kubectl exec app -- sh -c 'echo $COLOR'
+// Webernetes's sh -c splits words and runs the first; here $NAME and ${NAME} are filled in from
+// the environment first (not inside single quotes), as a shell does. No pipes, no ; and no &&.
+function expandVars(text, env) {
+  let out = "";
+  let single = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "'") single = !single;
+    if (ch === "$" && !single) {
+      const m = /^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/.exec(text.slice(i));
+      if (m) {
+        out += env.get(m[1] ?? m[2]) ?? "";
+        i += m[0].length - 1;
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+// -> an exit code if the command is one of these, otherwise undefined
+async function shellBasics(image, ctx, argv) {
+  if (argv[0] === "echo") {
+    const noNewline = argv[1] === "-n";
+    ctx.writeStdout(argv.slice(noNewline ? 2 : 1).join(" ") + (noNewline ? "" : "\n"));
+    return 0;
+  }
+  if (argv[0] === "sh" && argv[1] === "-c" && argv[2] !== undefined) {
+    const parts = image.splitShellWords(expandVars(argv[2], ctx.env));
+    if (parts.length === 0) return 0;
+    return await image.exec(ctx, parts);
+  }
+  return undefined;
+}
+
 export function nginxImage(version) {
   const release = NGINX_RELEASES[version] ?? version;
   return class NginxImage extends BaseImage {
@@ -90,6 +140,8 @@ export function nginxImage(version) {
     defaultCommand = ["nginx", "-g", "daemon off;"];
 
     async exec(ctx, argv) {
+      const basic = await shellBasics(this, ctx, argv);
+      if (basic !== undefined) return basic;
       if (argv[0] === "nginx" && argv[1] === "-v" && argv.length === 2) {
         ctx.writeStderr(`nginx version: nginx/${release}\n`);
         return 0;
@@ -358,6 +410,8 @@ export class BusyBox extends BaseImage {
   static imageVersion = "1.36";
 
   async exec(ctx, argv) {
+    const basic = await shellBasics(this, ctx, argv);
+    if (basic !== undefined) return basic;
     if (argv[0] === "wget") return busyboxWget(ctx, argv.slice(1));
     if (argv[0] === "hostname" && argv.length === 1) {
       ctx.writeStdout(`${ctx.pod?.name ?? ctx.pod?.config?.pod?.metadata?.name ?? ""}\n`);

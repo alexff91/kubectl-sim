@@ -38,6 +38,16 @@ function podSpecErrors(spec, path) {
     } else if (seen.has(c.name)) errs.push(`${p}.name: Duplicate value: "${c.name}"`);
     seen.add(c.name);
     if (!c.image) errs.push(`${p}.image: Required value`);
+    (c.env ?? []).forEach((e, j) => {
+      for (const kind of ["configMapKeyRef", "secretKeyRef"]) {
+        const ref = e?.valueFrom?.[kind];
+        if (!ref) continue;
+        if (!ref.name) {
+          errs.push(`${p}.env[${j}].valueFrom.${kind}.name: Invalid value: "": a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')`);
+        }
+        if (!ref.key) errs.push(`${p}.env[${j}].valueFrom.${kind}.key: Required value`);
+      }
+    });
   });
   return errs;
 }
@@ -50,8 +60,76 @@ const SERVICE_PORT_FIELDS = ["appProtocol", "name", "nodePort", "port", "protoco
 
 // The API server decodes strictly: a field it does not know is a BadRequest, before any
 // validation. Returns the unknown fields of a Service, as "spec.selektor".
+const ENV_SOURCE_FIELDS = ["configMapKeyRef", "fieldRef", "fileKeyRef", "resourceFieldRef", "secretKeyRef"];
+const ENV_FROM_FIELDS = ["configMapRef", "prefix", "secretRef"];
+// the env part of a pod spec: valueFrom.configMapRef and envFrom[].configMapKeyRef are the two
+// mix-ups people make (k3s v1.34.1, 18 Dec 2026)
+function unknownEnvFields(spec, path) {
+  const out = [];
+  (Array.isArray(spec?.containers) ? spec.containers : []).forEach((c, i) => {
+    (Array.isArray(c?.env) ? c.env : []).forEach((e, j) => {
+      for (const k of Object.keys(e?.valueFrom ?? {})) if (!ENV_SOURCE_FIELDS.includes(k)) out.push(`${path}.containers[${i}].env[${j}].valueFrom.${k}`);
+    });
+    (Array.isArray(c?.envFrom) ? c.envFrom : []).forEach((e, j) => {
+      for (const k of Object.keys(e ?? {})) if (!ENV_FROM_FIELDS.includes(k)) out.push(`${path}.containers[${i}].envFrom[${j}].${k}`);
+    });
+  });
+  return out;
+}
+
+// What the API server cannot decode at all, before any validation: a number or a bool where the
+// field is a string (YAML `SIZE: 3`, `value: true`), and Secret data that is not base64.
+// Returns the text after "cannot be handled as a <Kind>: ", or undefined.
+// Captured on k3s v1.34.1, 18 Dec 2026, for a Pod, a ConfigMap and a Secret.
+const jsonType = (v) => (typeof v === "number" ? "number" : typeof v === "boolean" ? "bool" : undefined);
+export function decodeError(obj) {
+  if (obj?.kind === "ConfigMap") {
+    for (const v of Object.values(obj.data ?? {})) if (jsonType(v)) return `json: cannot unmarshal ${jsonType(v)} into Go struct field ConfigMap.data of type string`;
+  }
+  if (obj?.kind === "Secret") {
+    for (const v of Object.values(obj.data ?? {})) {
+      if (jsonType(v)) return `json: cannot unmarshal ${jsonType(v)} into Go struct field Secret.data of type []uint8`;
+      const at = base64ErrorAt(String(v ?? ""));
+      if (at !== undefined) return `illegal base64 data at input byte ${at}`;
+    }
+    for (const v of Object.values(obj.stringData ?? {})) if (jsonType(v)) return `json: cannot unmarshal ${jsonType(v)} into Go struct field Secret.stringData of type string`;
+  }
+  if (obj?.kind === "Pod") {
+    for (const c of Array.isArray(obj.spec?.containers) ? obj.spec.containers : []) {
+      for (const e of Array.isArray(c?.env) ? c.env : []) if (jsonType(e?.value)) return `json: cannot unmarshal ${jsonType(e.value)} into Go struct field EnvVar.spec.containers.env.value of type string`;
+    }
+  }
+  return undefined;
+}
+
+// Where Go's base64.StdEncoding gives up, as in "illegal base64 data at input byte 4": at a
+// character outside the alphabet, or at the start of a last group that is not four characters
+// long ("s3cret": byte 4; "abc123!": byte 6; "password" decodes). undefined = valid.
+export function base64ErrorAt(text) {
+  const ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const chars = [];
+  for (let i = 0; i < text.length; i++) if (text[i] !== "\n" && text[i] !== "\r") chars.push([text[i], i]);
+  for (let g = 0; g < chars.length; g += 4) {
+    const group = chars.slice(g, g + 4);
+    for (let j = 0; j < group.length; j++) {
+      const [ch, at] = group[j];
+      if (ch === "=") {
+        // padding: only as the 3rd and 4th, or the 4th, character of the last group
+        const rest = group.slice(j).every(([c]) => c === "=");
+        if (j < 2 || !rest || group.length !== 4 || g + 4 !== chars.length) return at;
+        break;
+      }
+      if (!ALPHABET.includes(ch)) return at;
+    }
+    if (group.length < 4) return group[0][1];
+  }
+  return undefined;
+}
+
 export function unknownFields(obj) {
   const out = [];
+  if (obj?.kind === "Pod") return unknownEnvFields(obj.spec, "spec");
+  if (obj?.kind === "Deployment" || obj?.kind === "ReplicaSet") return unknownEnvFields(obj.spec?.template?.spec, "spec.template.spec");
   if (obj?.kind !== "Service" || !obj.spec || typeof obj.spec !== "object") return out;
   for (const k of Object.keys(obj.spec)) if (!SERVICE_SPEC_FIELDS.includes(k)) out.push(`spec.${k}`);
   (Array.isArray(obj.spec.ports) ? obj.spec.ports : []).forEach((p, i) => {

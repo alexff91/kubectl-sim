@@ -138,24 +138,27 @@ Prefix `kubectl` or `k` is optional. Every command takes `-n/--namespace`.
 
 | Command | Flags and forms |
 |---|---|
-| `get` | pods/po, deployments/deploy, replicasets/rs, services/svc, endpointslices, endpoints/ep, configmaps/cm, secrets, namespaces/ns, nodes/no, events/ev, `all`; several types at once (`get deploy,svc`), `TYPE/NAME`; `-A`, `-l`, `-o wide\|yaml\|json\|name`, `--show-labels`, `--no-headers`, `--sort-by`, `--ignore-not-found` |
+| `get` | pods/po, deployments/deploy, replicasets/rs, services/svc, endpointslices, endpoints/ep, configmaps/cm, secrets, namespaces/ns, nodes/no, events/ev, `all`; several types at once (`get deploy,svc`), `TYPE/NAME`; `-A`, `-l`, `-o wide\|yaml\|json\|name`, `-o jsonpath='{.data.KEY}'` (fields, `[N]`, `[*]`, quoted text), `--show-labels`, `--no-headers`, `--sort-by`, `--ignore-not-found` |
 | `describe` | pod, deployment, replicaset, service, endpointslice with the real layout; other kinds with a generic one; `-l`, `-A` |
 | `logs` | `POD`, `deploy/NAME`, `-c`, `-p/--previous`, `--tail`, `--timestamps` |
 | `apply` | `-f FILE`, `-f DIR` (with `-R`), multi-document YAML or JSON, `List`; `--dry-run=client`, `-o yaml\|json\|name`; created / configured / unchanged |
-| `create` | `-f FILE`; `deployment NAME --image --replicas --port`; `namespace`; `configmap NAME --from-literal --from-file`; `secret generic NAME --from-literal --from-file`; `--dry-run=client -o yaml` |
+| `create` | `-f FILE`; `deployment NAME --image --replicas --port`; `namespace`; `configmap NAME --from-literal --from-file --from-env-file`; `secret generic NAME --from-literal --from-file --from-env-file`; `--dry-run=client -o yaml` |
 | `run` | `NAME --image`, `--restart`, `--port`, `--env`, `--labels`, `--command -- ...`, `--dry-run=client -o yaml` |
 | `scale` | `deployment/NAME --replicas`, `--current-replicas` |
 | `set image` | `deployment/NAME CONTAINER=IMAGE` |
 | `expose` | `deployment NAME` or `pod NAME`, `--port`, `--target-port`, `--type ClusterIP\|NodePort`, `--name`, `--selector`, `--dry-run=client -o yaml` |
 | `delete` | `TYPE NAME...`, `TYPE/NAME`, `-f`, `-l`, `--all`, `-A`, `--force --grace-period=0`, `--wait=false`, `--ignore-not-found` |
 | `rollout` | `status` (`--timeout`, `--watch=false`), `history` (`--revision`), `undo` (`--to-revision`), `restart` |
-| `exec` | `POD -- COMMAND ...`, `-c`; non-interactive only |
+| `exec` | `POD -- COMMAND ...`, `deploy/NAME -- COMMAND ...`, `-c`; non-interactive only |
 | `api-resources`, `version`, `help` | |
 
 Kinds you can apply: Pod, Deployment, ReplicaSet, Service, Namespace, ConfigMap,
 Secret. A ConfigMap or Secret can be used through `env[].valueFrom` and `envFrom`
-(with `prefix`); a missing one shows up as `CreateContainerConfigError`, as on a
-real cluster.
+(with `prefix`); a missing one, or a missing key, shows up as
+`CreateContainerConfigError`, as on a real cluster, and the pod starts by itself
+once it exists. Every namespace holds the ConfigMap `kube-root-ca.crt`, as on a
+real cluster (its certificate is a placeholder). Inside a container, `env`,
+`printenv`, `echo` and `sh -c 'echo $NAME'` show what the pod really got.
 
 ### Course images
 
@@ -199,11 +202,15 @@ OOM-killed.
 - `-w/--watch` and `logs -f`: there is no stream to follow; they fail with a
   message saying to run the command again.
 - Interactive `exec -it` / `run -it`, `port-forward`, `attach`, `cp`, `top`,
-  `edit`, `patch`, `label`, `annotate`, `-o jsonpath`, `-o custom-columns`.
+  `edit`, `patch`, `label`, `annotate`, `set env`, `-o custom-columns`; in
+  `-o jsonpath`, filters, ranges and unions.
 - Resource requests and limits are stored and shown, but the scheduler ignores
   them and nothing enforces CPU. Memory is enforced only by images that check it
   (`polinux/stress`).
-- Volumes: none. `describe pod` prints an empty `Volumes:` section.
+- Volumes: none. `describe pod` prints an empty `Volumes:` section, and a
+  ConfigMap or Secret cannot be mounted as files: they reach a container as
+  environment variables only.
+- `apply -f -` (a manifest on standard input).
 - Updating a live Pod: kubectl-sim allows the same fields as the API server
   (container images, `activeDeadlineSeconds`, added tolerations, grace period)
   only when the pod was created with `apply`, since it compares with the
@@ -333,6 +340,45 @@ gone; the rest of a shorthand cluster in `unknown shorthand flag: 'O' in -O-`; n
   another order and without `PATH`, `HOSTNAME` and `HOME`; `sh -c` does not do pipes.
 - `wget -T 3` to a port the Service does not have answers `download timed out` at once, not
   after three seconds; without `-T` it answers `Connection timed out` at once (134 s on k3s).
+
+Compared with the same k3s v1.34.1 on the ConfigMaps and Secrets level
+(`test/capture-k3s-l4.test.js`, two captures on 18 Dec 2026: 196 and 90 kubectl commands). The
+simulator printed the same as the real cluster for 90 of the 196 before the fixes and for 155
+after; for 78 of the 90 in the second run, which checked the answers that were still guesses.
+Fixed in 0.1.4 to match it: `kube-root-ca.crt` in every namespace, back at once when deleted;
+`describe configmap` with `Annotations` and `BinaryData`, `describe secret` with sizes in a
+column and no `Events` line; `create configmap` and `create secret generic` in kubectl's own
+words (`failed to create configmap: … already exists`, exactly one NAME, a key that is not a
+valid key — worded differently for the two kinds — a key given twice), `--from-env-file`, a
+dry-run Secret without `type`; `-o jsonpath`; JSON output with sorted keys; what a container
+sees in `env` (`PATH`, `HOSTNAME`, the image's own `ENV`, the pod's variables, the Service
+variables, `HOME`), an `optional` reference that is simply not set; `exec deploy/NAME` without
+the "Found N pods" line; `describe` with `Environment Variables from:`; the kubelet's
+`couldn't find key … in ConfigMap …`; `apply` warning about the missing last-applied annotation
+on a ConfigMap or Secret made by `create`, and writing that annotation as kubectl does; the API
+server's refusals — `valueFrom.configMapRef`, `envFrom[].configMapKeyRef` (unknown field), a
+`configMapKeyRef` without `key`, a number or bool where a string belongs (`SIZE: 3`,
+`value: true`), Secret `data` that is not base64 (`illegal base64 data at input byte 4`); a
+Secret written with `stringData` is `configured` on every apply; `rollout restart` of a pod, and
+with nothing after it. The second capture was for answers 0.1.3 still guessed. Five were wrong
+and are now the real text: the Secret key-name message, `-o jsonpath` with no template, a bare
+number in a ConfigMap (it was accepted), plain text under a Secret's `data` (accepted too), and
+re-applying `stringData` (it said `unchanged`). What still differs:
+
+- On a real node the `KUBERNETES_*` lines of `env`, and the keys of one `envFrom` source, come
+  out in a different order from pod to pod (Go map order). Here: Service variables in one fixed
+  order, `envFrom` keys sorted.
+- `apply` prints its warning on stderr and `configured` on stdout; which comes first on a
+  terminal is not modelled. The warning is printed for ConfigMaps and Secrets only; a real
+  kubectl prints it for any object made by `create`, `run` or `expose` and then applied.
+- `describe pod` has no service-account mount, no `kube-api-access` volume and no tolerations;
+  `get pod -o yaml` lacks them too.
+- `kubectl set env`, `get events --field-selector` and `kubectl create secret tls|docker-registry`
+  are not there. `rollout status` prints fewer "Waiting…" lines than k3s.
+- The image `ENV` lines are those of nginx:1.25, 1.26 and 1.27 as captured; another image has
+  none.
+- The kube-system ConfigMaps of a real cluster (`coredns`, `extension-apiserver-authentication`,
+  …) do not exist, so `get cm -A` is shorter.
 
 ### Compatibility layer
 

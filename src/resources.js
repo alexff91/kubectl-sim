@@ -17,10 +17,13 @@ const apps = (c) => c.api.appsv1;
 
 function storeType(key, kind) {
   return {
-    list: async (c, ns) => ({
-      items: [...getStore(c)[key].values()].filter((o) => !ns || o.metadata.namespace === ns).map(clone),
-    }),
+    list: async (c, ns) => {
+      if (key === "configmaps") await ensureRootCA(c);
+      const byName = (a, b) => (a.metadata.namespace + "/" + a.metadata.name < b.metadata.namespace + "/" + b.metadata.name ? -1 : 1);
+      return { items: [...getStore(c)[key].values()].filter((o) => !ns || o.metadata.namespace === ns).sort(byName).map(clone) };
+    },
     read: async (c, ns, name) => {
+      if (key === "configmaps") await ensureRootCA(c);
       const o = getStore(c)[key].get(`${ns}/${name}`);
       if (!o) {
         const e = new Error(`${key} "${name}" not found`);
@@ -30,14 +33,18 @@ function storeType(key, kind) {
       return clone(o);
     },
     del: async (c, ns, name) => {
+      if (key === "configmaps") await ensureRootCA(c);
       const ok = getStore(c)[key].delete(`${ns}/${name}`);
       if (!ok) {
         const e = new Error(`${key} "${name}" not found`);
         e.name = "NotFound";
         throw e;
       }
+      // the root-CA publisher puts a deleted kube-root-ca.crt back at once
+      if (key === "configmaps") await ensureRootCA(c);
     },
     create: async (c, ns, body) => {
+      if (key === "configmaps") await ensureRootCA(c);
       const s = getStore(c);
       const k = `${ns}/${body.metadata.name}`;
       if (s[key].has(k)) {
@@ -64,6 +71,43 @@ function storeType(key, kind) {
       return clone(obj);
     },
   };
+}
+
+// Every namespace of a real cluster holds a ConfigMap kube-root-ca.crt: the cluster's CA, mounted
+// into every pod so it can check the API server's certificate. So `kubectl get cm` is never empty,
+// and a deleted one is back at once (k3s v1.34.1, 18 Dec 2026). The certificate here is a
+// placeholder: a simulated cluster has none. It brings its own uid and resourceVersion, so the
+// ConfigMaps a person creates keep theirs.
+export const ROOT_CA = "kube-root-ca.crt";
+const ROOT_CA_TEXT = "-----BEGIN CERTIFICATE-----\n(kubectl-sim: a simulated cluster has no real certificate)\n-----END CERTIFICATE-----\n";
+const ROOT_CA_NOTE =
+  "Contains a CA bundle that can be used to verify the kube-apiserver when using internal endpoints such as the internal service IP or kubernetes.default.svc. No other usage is guaranteed across distributions of Kubernetes clusters.";
+async function ensureRootCA(c) {
+  const s = getStore(c);
+  s.rootCaSeen ??= new Set();
+  const namespaces = (await c.api.corev1.listNamespace({})).items ?? [];
+  for (const n of namespaces) {
+    const ns = n.metadata.name;
+    const k = `${ns}/${ROOT_CA}`;
+    if (s.configmaps.has(k)) continue;
+    const again = s.rootCaSeen.has(ns);
+    s.rootCaSeen.add(ns);
+    // a re-created one is a new object: `kubectl delete` waits for the old uid to be gone
+    s.rootCaMade = (s.rootCaMade ?? 0) + (again ? 1 : 0);
+    s.configmaps.set(k, {
+      apiVersion: "v1",
+      data: { "ca.crt": ROOT_CA_TEXT },
+      kind: "ConfigMap",
+      metadata: {
+        annotations: { "kubernetes.io/description": ROOT_CA_NOTE },
+        creationTimestamp: again ? rfc3339(c.clock.nowMs()) : (n.metadata.creationTimestamp ?? rfc3339(c.clock.nowMs())),
+        name: ROOT_CA,
+        namespace: ns,
+        resourceVersion: "1",
+        uid: again ? `kube-root-ca-${ns}-${s.rootCaMade}` : `kube-root-ca-${ns}`,
+      },
+    });
+  }
 }
 
 function normalizeStored(c, kind, ns, body, prev) {

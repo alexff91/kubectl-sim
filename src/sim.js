@@ -14,7 +14,7 @@
 
 import { Cluster } from "@ngrok/webernetes";
 import { isOOMKilled } from "./oom.js";
-import { courseImages, noteCaller } from "./images.js";
+import { courseImages, noteCaller, imageEnv } from "./images.js";
 import { createMemoryFs } from "./vfs.js";
 
 const installed = new WeakSet();
@@ -151,15 +151,16 @@ function decodeBase64(s) {
   return Buffer.from(s, "base64").toString("utf8");
 }
 
+// What a process in the container sees, in the order `env` prints it on a real node (containerd,
+// k3s v1.34.1, 18 Dec 2026): PATH and HOSTNAME, the image's own ENV, what the pod spec asks for
+// (envFrom, then env), the Service variables, HOME. On a real node the KUBERNETES_* lines and the
+// keys of one envFrom source come out in a different order from pod to pod (Go map order); here
+// the order is fixed.
 function resolveConfigEnv(cluster, pod, container, envs) {
   const ns = pod.metadata?.namespace ?? "default";
   const store = getStore(cluster);
-  const values = new Map(envs.map((e) => [e.name, e.value]));
-  const order = envs.map((e) => e.name);
-  const put = (name, value) => {
-    if (!values.has(name)) order.push(name);
-    values.set(name, value);
-  };
+  const declared = new Set((container.env ?? []).map((e) => e.name));
+  const given = new Map(envs.map((e) => [e.name, e.value]));
   const lookup = (kind, name) => {
     const obj = (kind === "configmap" ? store.configmaps : store.secrets).get(`${ns}/${name}`);
     if (!obj) return undefined;
@@ -168,6 +169,7 @@ function resolveConfigEnv(cluster, pod, container, envs) {
     for (const [k, v] of Object.entries(obj.data ?? {})) out[k] = decodeBase64(v);
     return out;
   };
+  const fromSpec = new Map();
   // envFrom first; explicit env wins, as in the kubelet.
   for (const src of container.envFrom ?? []) {
     const ref = src.configMapRef ? ["configmap", src.configMapRef] : src.secretRef ? ["secret", src.secretRef] : null;
@@ -177,29 +179,41 @@ function resolveConfigEnv(cluster, pod, container, envs) {
       if (ref[1].optional) continue;
       return [[], new Error(`${ref[0]} "${ref[1].name}" not found`)];
     }
-    for (const [k, v] of Object.entries(data)) {
-      const explicit = (container.env ?? []).some((e) => e.name === (src.prefix ?? "") + k);
-      if (!explicit) put((src.prefix ?? "") + k, v);
-    }
+    for (const k of Object.keys(data).sort()) fromSpec.set((src.prefix ?? "") + k, data[k]);
   }
   for (const e of container.env ?? []) {
     const vf = e.valueFrom;
-    if (!vf) continue;
-    const ref = vf.configMapKeyRef ? ["configmap", vf.configMapKeyRef] : vf.secretKeyRef ? ["secret", vf.secretKeyRef] : null;
-    if (!ref) continue;
+    const ref = vf?.configMapKeyRef ? ["configmap", vf.configMapKeyRef] : vf?.secretKeyRef ? ["secret", vf.secretKeyRef] : null;
+    if (!ref) {
+      fromSpec.delete(e.name);
+      fromSpec.set(e.name, given.get(e.name) ?? e.value ?? "");
+      continue;
+    }
     const data = lookup(ref[0], ref[1].name);
     if (!data) {
+      // optional: the variable is simply not set
       if (ref[1].optional) continue;
       return [[], new Error(`${ref[0]} "${ref[1].name}" not found`)];
     }
     if (!(ref[1].key in data)) {
       if (ref[1].optional) continue;
-      const what = ref[0] === "configmap" ? "configmap" : "secret";
-      return [[], new Error(`couldn't find key ${ref[1].key} in ${what[0].toUpperCase() + what.slice(1)} ${ns}/${ref[1].name}`)];
+      return [[], new Error(`couldn't find key ${ref[1].key} in ${ref[0] === "configmap" ? "ConfigMap" : "Secret"} ${ns}/${ref[1].name}`)];
     }
-    put(e.name, data[ref[1].key]);
+    fromSpec.delete(e.name);
+    fromSpec.set(e.name, data[ref[1].key]);
   }
-  return [order.map((name) => ({ name, value: values.get(name) })), undefined];
+  const out = new Map();
+  out.set("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+  out.set("HOSTNAME", pod.spec?.hostname ?? pod.metadata?.name ?? "");
+  for (const [k, v] of imageEnv(container.image)) out.set(k, v);
+  for (const [k, v] of fromSpec) {
+    out.delete(k);
+    out.set(k, v);
+  }
+  // the Service variables: whatever Webernetes made that the pod spec did not name
+  for (const [k, v] of given) if (!declared.has(k) && !out.has(k)) out.set(k, v);
+  if (!out.has("HOME")) out.set("HOME", "/root");
+  return [[...out].map(([name, value]) => ({ name, value })), undefined];
 }
 
 // Every cluster has a Service named kubernetes in default: the API server, the first address of

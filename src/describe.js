@@ -156,7 +156,8 @@ function describeStatus(name, state, w) {
 
 function describeEnv(container, w) {
   const env = container.env ?? [];
-  w.write(2, `Environment:${env.length === 0 && !(container.envFrom ?? []).length ? "\t<none>" : ""}\n`);
+  // envFrom has a heading of its own, above Environment (k3s v1.34.1, 18 Dec 2026)
+  if ((container.envFrom ?? []).length) w.write(2, "Environment Variables from:\n");
   for (const e of container.envFrom ?? []) {
     let from = "";
     let name = "";
@@ -173,6 +174,7 @@ function describeEnv(container, w) {
     if (!e.prefix) w.write(3, `${name}\t${from}\tOptional: ${optional}\n`);
     else w.write(3, `${name}\t${from} with prefix '${e.prefix}'\tOptional: ${optional}\n`);
   }
+  w.write(2, `Environment:${env.length === 0 ? "\t<none>" : ""}\n`);
   for (const e of env) {
     if (!e.valueFrom) {
       String(e.value ?? "")

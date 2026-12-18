@@ -26,10 +26,10 @@ import { headers, rowFor, aggregateEvents } from "./printers.js";
 import { describePod, describeDeployment, describeReplicaSet, describeService, describeEndpointSlice, SIM_PREFIX } from "./describe.js";
 import { installCompat, advance, containerLog, settle } from "./sim.js";
 import { createMemoryFs } from "./vfs.js";
-import { validate, unknownFields } from "./validate.js";
+import { validate, unknownFields, decodeError } from "./validate.js";
 import { applyDefaults } from "./defaults.js";
 
-export const VERSION = "0.1.3";
+export const VERSION = "0.1.4";
 const LAST_APPLIED = "kubectl.kubernetes.io/last-applied-configuration";
 const REVISION = "deployment.kubernetes.io/revision";
 const CHANGE_CAUSE = "kubernetes.io/change-cause";
@@ -229,8 +229,10 @@ function printObjects(objs, format, single) {
     return yaml.stringify({ apiVersion: "v1", items: objs.map(toOutput), kind: "List", metadata: { resourceVersion: "" } });
   }
   if (format === "json") {
-    if (single) return JSON.stringify(toOutput(objs[0]), null, 4) + "\n";
-    return JSON.stringify({ apiVersion: "v1", items: objs.map(toOutput), kind: "List", metadata: { resourceVersion: "" } }, null, 4) + "\n";
+    // kubectl prints JSON with every map's keys in alphabetical order
+    const sorted = (v) => (Array.isArray(v) ? v.map(sorted) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v);
+    if (single) return JSON.stringify(sorted(toOutput(objs[0])), null, 4) + "\n";
+    return JSON.stringify(sorted({ apiVersion: "v1", items: objs.map(toOutput), kind: "List", metadata: { resourceVersion: "" } }), null, 4) + "\n";
   }
   throw new CmdError(`unable to match a printer suitable for the output format "${format}", allowed formats are: json,name,wide,yaml`);
 }
@@ -238,6 +240,45 @@ function printObjects(objs, format, single) {
 // ---------------------------------------------------------------------------
 // get
 // ---------------------------------------------------------------------------
+
+// -o jsonpath=TEMPLATE, the part people use: text, {.a.b}, {.a[0].b}, {.items[*].metadata.name}
+// and {"\n"}. A string prints as it is, a map or list as JSON, a missing field as nothing; there
+// is no newline at the end unless the template has one (k3s v1.34.1, 18 Dec 2026). Filters,
+// ranges and unions are not here.
+function jsonpathCheck(template) {
+  let depth = 0;
+  for (const ch of template) {
+    if (ch === "{") depth++;
+    else if (ch === "}") depth--;
+    if (depth < 0 || depth > 1) break;
+  }
+  if (depth !== 0) throw new CmdError(`error parsing jsonpath ${template}, unclosed action`);
+  for (const m of template.matchAll(/\{([^}]*)\}/g)) {
+    const expr = m[1].trim();
+    if (/^"(?:[^"\\]|\\.)*"$/.test(expr) || /^'(?:[^'\\]|\\.)*'$/.test(expr)) continue;
+    if (!/^\$?(\.[A-Za-z0-9_\-/]+|\.?\[(\d+|\*)\]|\.\*|\.)*$/.test(expr)) throw new CmdError(`kubectl-sim's jsonpath reads fields, [N] and [*] only: {${expr}}`);
+  }
+}
+
+function jsonpathRender(template, root) {
+  const show = (v) => (v === undefined || v === null ? "" : typeof v === "object" ? JSON.stringify(v) : String(v));
+  return template.replace(/\{([^}]*)\}/g, (_all, raw) => {
+    const expr = raw.trim();
+    if (/^["']/.test(expr)) return expr.slice(1, -1).replace(/\\n/g, "\n").replace(/\\t/g, "\t");
+    let values = [root];
+    for (const step of expr.replace(/^\$/, "").match(/\.[A-Za-z0-9_\-/]+|\[(?:\d+|\*)\]|\.\*/g) ?? []) {
+      const next = [];
+      for (const v of values) {
+        if (v === undefined || v === null) continue;
+        if (step === "[*]" || step === ".*") next.push(...(Array.isArray(v) ? v : typeof v === "object" ? Object.values(v) : []));
+        else if (step.startsWith("[")) next.push(Array.isArray(v) ? v[Number(step.slice(1, -1))] : undefined);
+        else next.push(typeof v === "object" ? v[step.slice(1)] : undefined);
+      }
+      values = next;
+    }
+    return values.map(show).join(" ");
+  });
+}
 
 async function cmdGet(state, args, io) {
   const { flags, positional } = parseFlags(
@@ -263,9 +304,12 @@ async function cmdGet(state, args, io) {
     );
   }
   const format = flags.output ?? "";
-  if (!["", "wide", "yaml", "json", "name"].includes(format)) {
+  if (format === "jsonpath") throw new CmdError("template format specified but no template given");
+  const template = format.startsWith("jsonpath=") ? format.slice("jsonpath=".length) : null;
+  if (template === null && !["", "wide", "yaml", "json", "name"].includes(format)) {
     throw new CmdError(`unable to match a printer suitable for the output format "${format}", allowed formats are: json,name,wide,yaml`);
   }
+  if (template !== null) jsonpathCheck(template);
   const namespace = ns(state, flags);
   const allNs = !!flags["all-namespaces"];
   const selector = flags.selector ? parseSelector(flags.selector) : null;
@@ -293,6 +337,13 @@ async function cmdGet(state, args, io) {
     if (items.length) groups.push({ type: r.type, items });
   }
   const all = groups.flatMap((g) => g.items);
+  if (template !== null) {
+    // one named object is the root; anything else is a List, as with -o json
+    const single = reqs.length === 1 && reqs[0].names?.length === 1 && all.length === 1;
+    for (const e of errors) io.err(`Error from server (NotFound): ${e.message}\n`);
+    if (all.length || !single) io.out(jsonpathRender(template, single ? toOutput(all[0]) : { apiVersion: "v1", items: all.map(toOutput), kind: "List", metadata: { resourceVersion: "" } }));
+    return errors.length ? 1 : 0;
+  }
   if (format === "yaml" || format === "json") {
     const single = reqs.length === 1 && reqs[0].names?.length === 1 && all.length === 1;
     if (all.length || !single) io.out(printObjects(all, format, single));
@@ -415,12 +466,27 @@ async function describeOne(state, t, obj) {
   delete body.metadata;
   delete body.apiVersion;
   delete body.kind;
+  if (t.kind === "Secret" || t.kind === "ConfigMap") {
+    // kubectl never shows its own last-applied annotation here
+    const notes = Object.entries(obj.metadata.annotations ?? {}).filter(([k]) => k !== LAST_APPLIED);
+    // a long value goes on its own line, cut at 138 characters (kubectl's describe, k3s v1.34.1)
+    const note = ([k, v]) => (k.length + String(v).length + 2 > 140 ? `${k}:\n                ${String(v).length > 138 ? String(v).slice(0, 138) + "..." : v}` : `${k}: ${v}`);
+    lines.push(`Annotations:  ${notes.length ? notes.map(note).join("\n              ") : "<none>"}\n`);
+  }
   if (t.kind === "Secret") {
+    // sizes only, never the values; no Events line (k3s v1.34.1)
     lines.push(`\nType:  ${obj.type}\n\nData\n====\n`);
-    for (const [k, v] of Object.entries(obj.data ?? {})) lines.push(`${k}:  ${Math.floor((v.length * 3) / 4) - (v.endsWith("==") ? 2 : v.endsWith("=") ? 1 : 0)} bytes\n`);
+    const keys = Object.keys(obj.data ?? {}).sort();
+    const wide = Math.max(0, ...keys.map((k) => k.length)) + 1;
+    for (const k of keys) {
+      const v = obj.data[k];
+      lines.push(`${(k + ":").padEnd(wide)}  ${Math.floor((v.length * 3) / 4) - (v.endsWith("==") ? 2 : v.endsWith("=") ? 1 : 0)} bytes\n`);
+    }
+    return lines.join("");
   } else if (t.kind === "ConfigMap") {
     lines.push(`\nData\n====\n`);
-    for (const [k, v] of Object.entries(obj.data ?? {})) lines.push(`${k}:\n----\n${v}\n\n`);
+    for (const k of Object.keys(obj.data ?? {}).sort()) lines.push(`${k}:\n----\n${obj.data[k]}\n\n`);
+    lines.push(`\nBinaryData\n====\n`);
   } else {
     lines.push(yaml.stringify(body));
   }
@@ -714,9 +780,12 @@ async function nsExists(state, namespace) {
 async function applyObject(state, t, namespace, desired) {
   const withAnnotation = structuredClone(desired);
   if (t.kind === "ConfigMap" || t.kind === "Secret") {
+    // kubectl writes the object it was given, keys sorted, with an (empty) annotations map
+    const given = stripLastApplied(desired);
+    given.metadata = { annotations: {}, ...given.metadata };
     withAnnotation.metadata.annotations = {
       ...(withAnnotation.metadata.annotations ?? {}),
-      [LAST_APPLIED]: JSON.stringify(stripLastApplied(desired)) + "\n",
+      [LAST_APPLIED]: canonicalJson(given) + "\n",
     };
     let exists = true;
     try {
@@ -755,9 +824,10 @@ async function applyOrCreateFiles(state, flags, io, mode) {
       continue;
     }
     const unknown = unknownFields(doc.obj);
-    if (unknown.length) {
+    const undecodable = unknown.length ? `strict decoding error: ${unknown.map((f) => `unknown field "${f}"`).join(", ")}` : decodeError(doc.obj);
+    if (undecodable) {
       const version = String(doc.obj.apiVersion).split("/").at(-1);
-      io.err(`Error from server (BadRequest): error when creating "${doc.path}": ${t.kind} in version "${version}" cannot be handled as a ${t.kind}: strict decoding error: ${unknown.map((f) => `unknown field "${f}"`).join(", ")}\n`);
+      io.err(`Error from server (BadRequest): error when creating "${doc.path}": ${t.kind} in version "${version}" cannot be handled as a ${t.kind}: ${undecodable}\n`);
       failed = true;
       continue;
     }
@@ -790,11 +860,18 @@ async function applyOrCreateFiles(state, flags, io, mode) {
       let same = false;
       if (last) {
         try {
-          same = canonicalJson(JSON.parse(last)) === canonicalJson(stripLastApplied(desired));
+          same = canonicalJson(stripLastApplied(JSON.parse(last))) === canonicalJson(stripLastApplied(desired));
         } catch {
           same = false;
         }
+      } else if (mode === "apply" && (t.kind === "ConfigMap" || t.kind === "Secret")) {
+        // made by `kubectl create`, so there is nothing to compare with (k3s v1.34.1, 18 Dec 2026)
+        io.err(
+          `Warning: resource ${t.resource}/${name} is missing the kubectl.kubernetes.io/last-applied-configuration annotation which is required by kubectl apply. kubectl apply should only be used on resources created declaratively by either kubectl create --save-config or kubectl apply. The missing annotation will be patched automatically.\n`,
+        );
       }
+      // stringData is never stored, so a Secret written with it always differs from the live one
+      if (t.kind === "Secret" && Object.keys(desired.stringData ?? {}).length) same = false;
       verb = same ? "unchanged" : "configured";
       if (t.kind === "Pod" && verb === "configured" && last && flags["dry-run"] !== "client") {
         let oldSpec;
@@ -925,17 +1002,68 @@ async function createViaApi(state, t, namespace, body) {
   }
 }
 
-function parseLiterals(list, flagName) {
+const CONFIG_KEY = /^[-._a-zA-Z0-9]+$/;
+// kind: "ConfigMap" or "Secret"; the wording is kubectl's own (k3s v1.34.1, 18 Dec 2026)
+function addConfigKey(data, k, v, kind, name) {
+  if (!CONFIG_KEY.test(k)) {
+    const rule = "a valid config key must consist of alphanumeric characters, '-', '_' or '.' (e.g. 'key.name',  or 'KEY_NAME',  or 'key-name', regex used for validation is '[-._a-zA-Z0-9]+')";
+    // kubectl's two messages are not worded alike
+    throw new CmdError(kind === "ConfigMap" ? `"${k}" is not a valid key name for a ConfigMap: ${rule}` : `"${k}" is not valid key name for a Secret ${rule}`);
+  }
+  if (k in data) throw new CmdError(kind === "ConfigMap" ? `cannot add key "${k}", another key by that name already exists in Data for ConfigMap "${name}"` : `cannot add key ${k}, another key by that name already exists`);
+  data[k] = v;
+}
+
+function parseLiterals(list, kind, name) {
   const data = {};
   for (const item of list) {
     const eq = item.indexOf("=");
     if (eq <= 0) throw new CmdError(`invalid literal source ${item}, expected key=value`);
-    const k = item.slice(0, eq);
-    if (k in data) throw new CmdError(`cannot add key "${k}", another key by that name already exists in Data for ${flagName}`);
-    data[k] = item.slice(eq + 1);
+    addConfigKey(data, item.slice(0, eq), item.slice(eq + 1), kind, name);
   }
   return data;
 }
+
+// KEY=value lines of an env file (--from-env-file); blank lines and # comments are skipped
+function parseEnvFile(text, data, kind, name) {
+  for (const raw of String(text).split("\n")) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    addConfigKey(data, eq < 0 ? line : line.slice(0, eq), eq < 0 ? "" : line.slice(eq + 1), kind, name);
+  }
+}
+
+// `kubectl create configmap|secret generic`: kubectl wraps what the server said in its own words
+async function createConfigObject(state, flags, io, t, obj, label) {
+  try {
+    return await createAndReport(state, flags, io, t, obj);
+  } catch (e) {
+    if (e instanceof InvalidError) throw new CmdError(`failed to create ${label} ${e.message.replace(/^The /, "")}`);
+    if (e instanceof ServerError && e.reason === "AlreadyExists") throw new CmdError(`failed to create ${label} ${e.message}`);
+    throw e;
+  }
+}
+
+const CREATE_SECRET_HELP = `Create a secret with specified type.
+
+ A docker-registry type secret is for accessing a container registry.
+
+ A generic type secret indicate an Opaque secret type.
+
+ A tls type secret holds TLS certificate and its associated key.
+
+Available Commands:
+  docker-registry   Create a secret for use with a Docker registry
+  generic           Create a secret from a local file, directory, or literal value
+  tls               Create a TLS secret
+
+Usage:
+  kubectl create secret (docker-registry | generic | tls) [options]
+
+Use "kubectl create secret <command> --help" for more information about a given command.
+Use "kubectl options" for a list of global command-line options (applies to all commands).
+`;
 
 async function cmdCreate(state, args, io) {
   const spec = {
@@ -948,6 +1076,7 @@ async function cmdCreate(state, args, io) {
     output: { short: "o", type: "string" },
     "from-literal": { type: "array" },
     "from-file": { type: "array" },
+    "from-env-file": { type: "array" },
     type: { type: "string" },
   };
   const { flags, positional, dashArgs } = parseFlags(args, spec, "kubectl create");
@@ -993,31 +1122,60 @@ async function cmdCreate(state, args, io) {
     return createAndReport(state, flags, io, findType("namespaces"), { apiVersion: "v1", kind: "Namespace", metadata: { name }, spec: {}, status: {} });
   }
   if (what === "configmap" || what === "cm") {
+    if (rest.length !== 1) throw new CmdError(`exactly one NAME is required, got ${rest.length}\nSee 'kubectl create configmap -h' for help and examples`);
     const name = rest[0];
-    if (!name) throw new CmdError("exactly one NAME is required, got 0");
-    const data = parseLiterals(flags["from-literal"], name);
+    const data = parseLiterals(flags["from-literal"], "ConfigMap", name);
     for (const f of flags["from-file"]) {
       const [key, path] = f.includes("=") ? f.split("=") : [f.split("/").at(-1), f];
       const text = await state.fs.readFile(path);
       if (text === undefined) throw new CmdError(`error reading ${path}: no such file or directory`);
-      data[key] = text;
+      addConfigKey(data, key, text, "ConfigMap", name);
     }
-    return createAndReport(state, flags, io, findType("configmaps"), { apiVersion: "v1", kind: "ConfigMap", metadata: { name, ...(flags.namespace ? { namespace } : {}) }, data });
+    for (const path of flags["from-env-file"]) {
+      const text = await state.fs.readFile(path);
+      if (text === undefined) throw new CmdError(`error reading ${path}: no such file or directory`);
+      parseEnvFile(text, data, "ConfigMap", name);
+    }
+    const body = { apiVersion: "v1", ...(Object.keys(data).length ? { data } : {}), kind: "ConfigMap", metadata: { name, ...(flags.namespace ? { namespace } : {}) } };
+    return createConfigObject(state, flags, io, findType("configmaps"), body, "configmap:");
   }
   if (what === "secret") {
-    const [sub, name] = rest;
-    if (sub !== "generic") throw new CmdError(`kubectl-sim supports "create secret generic" only`);
-    if (!name) throw new CmdError("exactly one NAME is required, got 0");
-    const lit = parseLiterals(flags["from-literal"], name);
+    const [sub, ...names] = rest;
+    if (sub === undefined) {
+      // kubectl prints the subcommand's help and fails (an unknown flag fails first)
+      const flag = args.find((a) => a.startsWith("--"));
+      if (flag) throw new CmdError(`unknown flag: ${flag.split("=")[0]}\nSee 'kubectl create secret --help' for usage.`);
+      io.out(CREATE_SECRET_HELP);
+      return 1;
+    }
+    if (sub !== "generic") {
+      if (sub === "docker-registry" || sub === "tls") throw new CmdError(`kubectl-sim supports "create secret generic" only`);
+      const flag = args.find((a) => a.startsWith("--"));
+      if (flag) throw new CmdError(`unknown flag: ${flag.split("=")[0]}\nSee 'kubectl create secret --help' for usage.`);
+      io.out(CREATE_SECRET_HELP);
+      return 1;
+    }
+    if (names.length !== 1) throw new CmdError(`exactly one NAME is required, got ${names.length}\nSee 'kubectl create secret generic -h' for help and examples`);
+    const name = names[0];
+    const lit = parseLiterals(flags["from-literal"], "Secret", name);
     const data = {};
     for (const [k, v] of Object.entries(lit)) data[k] = encodeBase64(v);
     for (const f of flags["from-file"]) {
       const [key, path] = f.includes("=") ? f.split("=") : [f.split("/").at(-1), f];
       const text = await state.fs.readFile(path);
       if (text === undefined) throw new CmdError(`error reading ${path}: no such file or directory`);
-      data[key] = encodeBase64(text);
+      addConfigKey(data, key, encodeBase64(text), "Secret", name);
     }
-    return createAndReport(state, flags, io, findType("secrets"), { apiVersion: "v1", data, kind: "Secret", metadata: { name, ...(flags.namespace ? { namespace } : {}) }, type: flags.type ?? "Opaque" });
+    for (const path of flags["from-env-file"]) {
+      const text = await state.fs.readFile(path);
+      if (text === undefined) throw new CmdError(`error reading ${path}: no such file or directory`);
+      const plain = {};
+      parseEnvFile(text, plain, "Secret", name);
+      for (const [k, v] of Object.entries(plain)) addConfigKey(data, k, encodeBase64(v), "Secret", name);
+    }
+    // the dry-run YAML carries no type; the API server fills in Opaque when it stores the Secret
+    const body = { apiVersion: "v1", ...(Object.keys(data).length ? { data } : {}), kind: "Secret", metadata: { name, ...(flags.namespace ? { namespace } : {}) }, ...(flags.type ? { type: flags.type } : {}) };
+    return createConfigObject(state, flags, io, findType("secrets"), body, "secret");
   }
   throw new CmdError(`kubectl-sim cannot create "${what}"; supported: deployment, namespace, configmap, secret generic, -f FILE`);
 }
@@ -1423,7 +1581,10 @@ async function cmdRollout(state, args, io) {
   if (!["status", "history", "undo", "restart"].includes(sub)) {
     throw new CmdError(`kubectl-sim supports rollout status, history, undo and restart`);
   }
+  // `rollout restart` with nothing after it ends without the usual "See …" line (k3s v1.34.1)
+  if (sub === "restart" && positional.length === 0) throw new CmdError("required resource not specified");
   const { t, name } = singleTarget(positional, `rollout ${sub}`);
+  if (t.kind !== "Deployment" && sub === "restart") throw new CmdError(`${t.resource} "${name}" restarting is not supported`);
   if (t.kind !== "Deployment") throw new CmdError(`no ${sub === "status" ? "status viewer" : sub === "history" ? "history viewer" : "rollbacker"} has been implemented for "${kindString(t)}"`);
   const namespace = ns(state, flags);
   let d = await readOrNotFound(state, t, namespace, name);
@@ -1527,7 +1688,7 @@ async function cmdExec(state, args, io) {
   if (!dashArgs || dashArgs.length === 0) throw new CmdError("you must specify at least one command for the container");
   if (positional.length === 0) throw new CmdError("expected 'exec (POD | TYPE/NAME) [-c CONTAINER] [flags] -- COMMAND [args...]'.\nPOD or TYPE/NAME is a required argument for the exec command");
   const namespace = ns(state, flags);
-  const pod = await podForTarget(state, positional[0], namespace, io);
+  const pod = await podForTarget(state, positional[0], namespace, { ...io, err() {} });
   const cname = pickContainer(pod, flags.container, io);
   const cs = (pod.status?.containerStatuses ?? []).find((s) => s.name === cname);
   if (!cs?.state?.running) {

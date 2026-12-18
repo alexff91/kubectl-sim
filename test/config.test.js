@@ -53,9 +53,11 @@ after(() => sim.close());
 
 test("apply ConfigMap, Secret and a Deployment that reads them", async () => {
   assert.equal((await sim.run("kubectl apply -f app.yaml")).stdout, "configmap/app-config created\nsecret/db created\ndeployment.apps/app created\n");
-  assert.equal((await sim.run("kubectl apply -f app.yaml")).stdout, "configmap/app-config unchanged\nsecret/db unchanged\ndeployment.apps/app unchanged\n");
+  // a Secret written with stringData is "configured" on every apply: the stored one has only data (k3s v1.34.1)
+  assert.equal((await sim.run("kubectl apply -f app.yaml")).stdout, "configmap/app-config unchanged\nsecret/db configured\ndeployment.apps/app unchanged\n");
   await sim.advance(5000);
-  assert.match((await sim.run("kubectl get cm")).stdout, /^NAME +DATA +AGE\napp-config +2 +\d+s\n$/);
+  // kube-root-ca.crt is in every namespace of a real cluster
+  assert.match((await sim.run("kubectl get cm")).stdout, /^NAME +DATA +AGE\napp-config +2 +\d+s\nkube-root-ca\.crt +1 +\d+s\n$/);
   assert.match((await sim.run("kubectl get secrets")).stdout, /^NAME +TYPE +DATA +AGE\ndb +Opaque +1 +\d+s\n$/);
   const y = (await sim.run("kubectl get secret db -o yaml")).stdout;
   assert.match(y, /\ndata:\n  DATABASE_URL: cG9zdGdyZXM6Ly9kYjo1NDMyL2FwcA==\n/);
@@ -88,7 +90,7 @@ test("a missing ConfigMap blocks the container with CreateContainerConfigError",
 test("create configmap / secret generic from literals", async () => {
   assert.equal((await sim.run("kubectl create configmap app-config --from-literal=MODE=staging --from-literal=LEVEL=1")).stdout, "configmap/app-config created\n");
   assert.equal((await sim.run("kubectl create secret generic token --from-literal=TOKEN=s3cr3t")).stdout, "secret/token created\n");
-  assert.equal((await sim.run("kubectl create configmap app-config --from-literal=A=1")).stderr, 'Error from server (AlreadyExists): configmaps "app-config" already exists\n');
+  assert.equal((await sim.run("kubectl create configmap app-config --from-literal=A=1")).stderr, 'error: failed to create configmap: configmaps "app-config" already exists\n');
   await sim.advance(30_000);
   assert.doesNotMatch((await sim.run("kubectl get pods")).stdout, /CreateContainerConfigError/);
 });
