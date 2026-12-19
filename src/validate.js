@@ -48,7 +48,44 @@ function podSpecErrors(spec, path) {
         if (!ref.key) errs.push(`${p}.env[${j}].valueFrom.${kind}.key: Required value`);
       }
     });
+    for (const kind of ["livenessProbe", "readinessProbe", "startupProbe"]) errs.push(...probeErrors(c[kind], `${p}.${kind}`, kind));
   });
+  return errs;
+}
+
+// A probe as the API server checks it (pkg/apis/core/validation validateProbe; every message
+// captured on k3s v1.34.1, 19 Dec 2026): exactly one of exec, httpGet, tcpSocket, grpc; a port
+// that is a number from 1 to 65535 or a name; no negative numbers; and a liveness or startup
+// probe may not ask for more than one success.
+function probeErrors(probe, path, kind) {
+  if (probe === undefined || probe === null) return [];
+  const errs = [];
+  const inRange = (n) => Number.isInteger(n) && n >= 1 && n <= 65535;
+  let handlers = 0;
+  const one = (name) => {
+    if (probe[name] === undefined || probe[name] === null) return false;
+    if (handlers > 0) errs.push(`${path}.${name}: Forbidden: may not specify more than 1 handler type`);
+    handlers++;
+    return handlers === 1;
+  };
+  if (one("exec") && (probe.exec.command ?? []).length === 0) errs.push(`${path}.exec.command: Required value`);
+  if (one("httpGet")) {
+    const h = probe.httpGet;
+    // no path is accepted: the probe then asks for "/" (pod/bad created, k3s v1.34.1, 19 Dec 2026)
+    if (typeof h.port !== "string" && !inRange(h.port ?? 0)) errs.push(`${path}.httpGet.port: Invalid value: ${h.port ?? 0}: must be between 1 and 65535, inclusive`);
+  }
+  if (one("tcpSocket")) {
+    const t = probe.tcpSocket;
+    if (typeof t.port !== "string" && !inRange(t.port ?? 0)) errs.push(`${path}.tcpSocket.port: Invalid value: ${t.port ?? 0}: must be between 1 and 65535, inclusive`);
+  }
+  if (one("grpc") && !inRange(probe.grpc.port ?? 0)) errs.push(`${path}.grpc.port: Invalid value: ${probe.grpc.port ?? 0}: must be between 1 and 65535, inclusive`);
+  if (handlers === 0) errs.push(`${path}: Required value: must specify a handler type`);
+  for (const f of ["initialDelaySeconds", "timeoutSeconds", "periodSeconds", "successThreshold", "failureThreshold"]) {
+    if (typeof probe[f] === "number" && probe[f] < 0) errs.push(`${path}.${f}: Invalid value: ${probe[f]}: must be greater than or equal to 0`);
+  }
+  if (kind !== "readinessProbe" && typeof probe.successThreshold === "number" && probe.successThreshold !== 1 && probe.successThreshold >= 0) {
+    errs.push(`${path}.successThreshold: Invalid value: ${probe.successThreshold}: must be 1`);
+  }
   return errs;
 }
 
@@ -64,8 +101,31 @@ const ENV_SOURCE_FIELDS = ["configMapKeyRef", "fieldRef", "fileKeyRef", "resourc
 const ENV_FROM_FIELDS = ["configMapRef", "prefix", "secretRef"];
 // the env part of a pod spec: valueFrom.configMapRef and envFrom[].configMapKeyRef are the two
 // mix-ups people make (k3s v1.34.1, 18 Dec 2026)
-function unknownEnvFields(spec, path) {
+const PROBES = ["livenessProbe", "readinessProbe", "startupProbe"];
+const PROBE_FIELDS = ["exec", "failureThreshold", "grpc", "httpGet", "initialDelaySeconds", "periodSeconds", "successThreshold", "tcpSocket", "terminationGracePeriodSeconds", "timeoutSeconds"];
+const HANDLER_FIELDS = { exec: ["command"], httpGet: ["host", "httpHeaders", "path", "port", "scheme"], tcpSocket: ["host", "port"], grpc: ["port", "service"] };
+// a probe written one level too high (under spec instead of under the container), `httpget` for
+// httpGet, `periodseconds`: the two mix-ups of probes (k3s v1.34.1, 19 Dec 2026)
+function unknownProbeFields(spec, path) {
   const out = [];
+  if (spec && typeof spec === "object") for (const k of PROBES) if (k in spec) out.push(`${path}.${k}`);
+  (Array.isArray(spec?.containers) ? spec.containers : []).forEach((c, i) => {
+    for (const kind of PROBES) {
+      const probe = c?.[kind];
+      if (!probe || typeof probe !== "object") continue;
+      for (const k of Object.keys(probe)) {
+        if (!PROBE_FIELDS.includes(k)) out.push(`${path}.containers[${i}].${kind}.${k}`);
+        else if (HANDLER_FIELDS[k] && probe[k] && typeof probe[k] === "object") {
+          for (const f of Object.keys(probe[k])) if (!HANDLER_FIELDS[k].includes(f)) out.push(`${path}.containers[${i}].${kind}.${k}.${f}`);
+        }
+      }
+    }
+  });
+  return out;
+}
+
+function unknownEnvFields(spec, path) {
+  const out = unknownProbeFields(spec, path);
   (Array.isArray(spec?.containers) ? spec.containers : []).forEach((c, i) => {
     (Array.isArray(c?.env) ? c.env : []).forEach((e, j) => {
       for (const k of Object.keys(e?.valueFrom ?? {})) if (!ENV_SOURCE_FIELDS.includes(k)) out.push(`${path}.containers[${i}].env[${j}].valueFrom.${k}`);

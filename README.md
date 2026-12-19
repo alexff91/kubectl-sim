@@ -138,7 +138,7 @@ Prefix `kubectl` or `k` is optional. Every command takes `-n/--namespace`.
 
 | Command | Flags and forms |
 |---|---|
-| `get` | pods/po, deployments/deploy, replicasets/rs, services/svc, endpointslices, endpoints/ep, configmaps/cm, secrets, namespaces/ns, nodes/no, events/ev, `all`; several types at once (`get deploy,svc`), `TYPE/NAME`; `-A`, `-l`, `-o wide\|yaml\|json\|name`, `-o jsonpath='{.data.KEY}'` (fields, `[N]`, `[*]`, quoted text), `--show-labels`, `--no-headers`, `--sort-by`, `--ignore-not-found` |
+| `get` | pods/po, deployments/deploy, replicasets/rs, services/svc, endpointslices, endpoints/ep, configmaps/cm, secrets, namespaces/ns, nodes/no, events/ev, `all`; several types at once (`get deploy,svc`), `TYPE/NAME`; `-A`, `-l`, `-o wide\|yaml\|json\|name`, `-o jsonpath='{.data.KEY}'` (fields, `[N]`, `[*]`, `[?(@.type=="Ready")]`, quoted text), `--field-selector` (events by `involvedObject.name`, `type`, `reason`; pods by `status.phase`, `spec.nodeName`; anything by `metadata.name`), `--show-labels`, `--no-headers`, `--sort-by`, `--ignore-not-found` |
 | `describe` | pod, deployment, replicaset, service, endpointslice with the real layout; other kinds with a generic one; `-l`, `-A` |
 | `logs` | `POD`, `deploy/NAME`, `-c`, `-p/--previous`, `--tail`, `--timestamps` |
 | `apply` | `-f FILE`, `-f DIR` (with `-R`), multi-document YAML or JSON, `List`; `--dry-run=client`, `-o yaml\|json\|name`; created / configured / unchanged |
@@ -176,13 +176,21 @@ own (`busybox:1.36`, `hashicorp/http-echo:1.0`, `crccheck/hello-world:1.0`,
   (`Completed`), as the real image does.
   The page on `/` is the official image's, byte for byte (615 bytes); any other path is its
   404. The access log names the caller's address and user agent.
+  It serves what is in the container's `/usr/share/nginx/html`, which starts with `index.html`
+  and `50x.html`: `kubectl exec web -- rm /usr/share/nginx/html/index.html` and `/` answers 403
+  (`directory index of … is forbidden` in the log), `touch …/healthz` and `/healthz` answers 200
+  with nothing in it. A restarted container has the image's files again. `ls DIR` and `rm FILE`
+  work in `exec`. That is enough to break and mend an HTTP probe by hand.
 - `busybox:1.36` — replaces Webernetes's own with a `wget` that answers like BusyBox v1.36.1
   inside a pod: `-q`, `-O FILE` / `-O-`, `-T SEC`; the name goes through the cluster DNS
   (`web`, `web.default`, `web.default.svc.cluster.local`). Three failures, three lines:
   `wget: bad address 'x'` (no such Service), `wget: can't connect to remote host (IP):
   Connection refused` (no ready pod behind the Service, or nothing listens on `targetPort`),
   `wget: download timed out` (a port the Service does not have). A name the cluster does not
-  know is never fetched from the real network.
+  know is never fetched from the real network. `ls` and `rm` answer in BusyBox's words.
+  Its first process ignores SIGTERM, as `sleep 3600` or a shell does as process 1 on a real
+  node: a container the kubelet stops (a failed liveness probe, a deleted pod) lives on for the
+  grace period, 30 s by default, and then ends with exit code 137.
 - `polinux/stress` — the image the Kubernetes documentation uses in
   [Assign Memory Resources](https://kubernetes.io/docs/tasks/configure-pod-container/assign-memory-resource/).
   `stress --vm 1 --vm-bytes 250M` under a `100Mi` limit is killed: exit code 137,
@@ -203,7 +211,7 @@ OOM-killed.
   message saying to run the command again.
 - Interactive `exec -it` / `run -it`, `port-forward`, `attach`, `cp`, `top`,
   `edit`, `patch`, `label`, `annotate`, `set env`, `-o custom-columns`; in
-  `-o jsonpath`, filters, ranges and unions.
+  `-o jsonpath`, ranges, unions and filters other than `[?(@.field=="value")]`.
 - Resource requests and limits are stored and shown, but the scheduler ignores
   them and nothing enforces CPU. Memory is enforced only by images that check it
   (`polinux/stress`).
@@ -373,12 +381,55 @@ re-applying `stringData` (it said `unchanged`). What still differs:
   kubectl prints it for any object made by `create`, `run` or `expose` and then applied.
 - `describe pod` has no service-account mount, no `kube-api-access` volume and no tolerations;
   `get pod -o yaml` lacks them too.
-- `kubectl set env`, `get events --field-selector` and `kubectl create secret tls|docker-registry`
-  are not there. `rollout status` prints fewer "Waiting…" lines than k3s.
+- `kubectl set env` and `kubectl create secret tls|docker-registry` are not there.
+  `rollout status` prints fewer "Waiting…" lines than k3s.
 - The image `ENV` lines are those of nginx:1.25, 1.26 and 1.27 as captured; another image has
   none.
 - The kube-system ConfigMaps of a real cluster (`coredns`, `extension-apiserver-authentication`,
   …) do not exist, so `get cm -A` is shorter.
+
+Compared with the same k3s v1.34.1 on the Probes level (`test/capture-k3s-l5.test.js`, two
+captures on 19 Dec 2026: 140 and 64 kubectl commands). The simulator printed the same as the
+real cluster for 59 of the 140 before the fixes and for 116 after; for 59 of the 64 in the
+second run, which checked the answers that were still guesses. Fixed in 0.1.5 to match it:
+
+- **Every HTTP probe failed.** An address without a port is port 80, but Webernetes 0.6.1
+  refuses such a request unless it goes to a Service with one port, and `http://10.0.0.9:80/`
+  loses its `:80` when parsed. So a probe of port 80 was always "connection refused", and so was
+  a request to a pod's own address. Both work now (`src/sim.js`).
+- nginx serves the files of its container (above), so a probe can be broken and mended.
+- A probe is the kubelet calling: nginx logs the node's address and `kube-probe/1.34`, and the
+  `Host` it was sent carries the port (`host: "10.42.0.4:80"`).
+- The API server's refusals: two handlers in one probe (`may not specify more than 1 handler
+  type`), none (`must specify a handler type`), `successThreshold` other than 1 on a liveness or
+  startup probe, a negative number, a port of 0 or none, an exec probe without a command, and
+  unknown fields (`httpget`, `periodseconds`, a probe written under `spec` instead of under the
+  container). `httpGet` without a `path` is accepted.
+- `describe` lists events last seen in the same second in the order they were first written
+  (Pulled, Created, Started, then the probe failure), prints a probe path without a leading
+  slash as the real one does, and lists every old ReplicaSet of a deployment, the empty ones
+  too, oldest first.
+- `get --field-selector`, and `[?(@.type=="Ready")]` in `-o jsonpath`; a map printed by
+  jsonpath has its keys in alphabetical order.
+- BusyBox's first process ignores SIGTERM (above): a `sleep` killed by its liveness probe comes
+  back 30 s later with exit code 137, not at once with 143.
+
+The second capture was for answers that were still guesses. Seven were wrong and are now the
+real text: `httpGet` without `path` (it was refused), `rm` of a file that is not there (it said
+nothing), `ls /tmp` in an empty container (it said no such directory), the order of events
+filtered by `--field-selector`, the two error texts of a field selector the API server does not
+know or cannot read, and wget's progress line for an empty answer. What still differs:
+
+- Changing a probe of a running pod with `apply` is refused with the real first line
+  (`Forbidden: pod updates may not change fields other than …`); a real kubectl prints a diff of
+  the two pod specs after it.
+- A probe is the kubelet on the pod's node calling the pod. k3s with flannel shows the node's
+  bridge address (10.42.0.1) in nginx's log; here it is the node's own address (192.168.1.1).
+- `timeoutSeconds` is kept and shown, but a simulated container never answers slowly, so no
+  probe times out. `grpc` probes are validated and not run.
+- A field selector on a field this README does not list is answered `field label not
+  supported`, also for the few a real API server knows (`spec.hostNetwork`, `status.podIPs`,
+  `status.nominatedNodeName`).
 
 ### Compatibility layer
 
@@ -386,7 +437,8 @@ Webernetes does not set a reason on terminated containers, has no ConfigMaps or
 Secrets for env, and has no logs API. kubectl-sim fills those gaps from the
 outside (`src/sim.js`): it wraps each node's runtime to report `Error`,
 `Completed` or `OOMKilled`, wraps the kubelet's env builder to resolve ConfigMap
-and Secret references, and records container output for `logs`. Two of these
+and Secret references, records container output for `logs`, and gives an address
+without a port the port 80 (see the Probes level above). Three of these
 touch non-public parts of Webernetes, which is why the version is pinned.
 `FEASIBILITY.md` has the full evidence and the scripts that produced it.
 

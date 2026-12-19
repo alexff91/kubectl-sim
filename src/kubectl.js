@@ -22,14 +22,14 @@ import {
   isConflict,
   encodeBase64,
 } from "./resources.js";
-import { headers, rowFor, aggregateEvents } from "./printers.js";
+import { headers, rowFor, aggregateEvents, firstSeenOrder } from "./printers.js";
 import { describePod, describeDeployment, describeReplicaSet, describeService, describeEndpointSlice, SIM_PREFIX } from "./describe.js";
 import { installCompat, advance, containerLog, settle } from "./sim.js";
 import { createMemoryFs } from "./vfs.js";
 import { validate, unknownFields, decodeError } from "./validate.js";
 import { applyDefaults } from "./defaults.js";
 
-export const VERSION = "0.1.4";
+export const VERSION = "0.1.5";
 const LAST_APPLIED = "kubectl.kubernetes.io/last-applied-configuration";
 const REVISION = "deployment.kubernetes.io/revision";
 const CHANGE_CAUSE = "kubernetes.io/change-cause";
@@ -256,20 +256,34 @@ function jsonpathCheck(template) {
   for (const m of template.matchAll(/\{([^}]*)\}/g)) {
     const expr = m[1].trim();
     if (/^"(?:[^"\\]|\\.)*"$/.test(expr) || /^'(?:[^'\\]|\\.)*'$/.test(expr)) continue;
-    if (!/^\$?(\.[A-Za-z0-9_\-/]+|\.?\[(\d+|\*)\]|\.\*|\.)*$/.test(expr)) throw new CmdError(`kubectl-sim's jsonpath reads fields, [N] and [*] only: {${expr}}`);
+    if (!/^\$?(\.[A-Za-z0-9_\-/]+|\.?\[(\d+|\*)\]|\.?\[\?\(@\.[A-Za-z0-9_.\-/]+\s*==\s*(?:"[^"]*"|'[^']*'|[A-Za-z0-9_.\-]+)\)\]|\.\*|\.)*$/.test(expr)) throw new CmdError(`kubectl-sim's jsonpath reads fields, [N], [*] and [?(@.field=="value")] only: {${expr}}`);
   }
 }
 
 function jsonpathRender(template, root) {
-  const show = (v) => (v === undefined || v === null ? "" : typeof v === "object" ? JSON.stringify(v) : String(v));
+  // a map prints as JSON with its keys in alphabetical order, as Go writes a map
+  const sorted = (v) => (Array.isArray(v) ? v.map(sorted) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v);
+  const show = (v) => (v === undefined || v === null ? "" : typeof v === "object" ? JSON.stringify(sorted(v)) : String(v));
+  const FILTER = /^\.?\[\?\(@\.([A-Za-z0-9_.\-/]+)\s*==\s*(?:"([^"]*)"|'([^']*)'|([A-Za-z0-9_.\-]+))\)\]$/;
   return template.replace(/\{([^}]*)\}/g, (_all, raw) => {
     const expr = raw.trim();
     if (/^["']/.test(expr)) return expr.slice(1, -1).replace(/\\n/g, "\n").replace(/\\t/g, "\t");
     let values = [root];
-    for (const step of expr.replace(/^\$/, "").match(/\.[A-Za-z0-9_\-/]+|\[(?:\d+|\*)\]|\.\*/g) ?? []) {
+    for (const step of expr.replace(/^\$/, "").match(/\.?\[\?\([^)]*\)\]|\.[A-Za-z0-9_\-/]+|\[(?:\d+|\*)\]|\.\*/g) ?? []) {
       const next = [];
+      const f = FILTER.exec(step);
       for (const v of values) {
         if (v === undefined || v === null) continue;
+        if (f) {
+          // [?(@.type=="Ready")]: the items of a list whose field has that value
+          const want = f[2] ?? f[3] ?? f[4];
+          for (const item of Array.isArray(v) ? v : []) {
+            let got = item;
+            for (const k of f[1].split(".")) got = got === undefined || got === null ? undefined : got[k];
+            if (got !== undefined && String(got) === want) next.push(item);
+          }
+          continue;
+        }
         if (step === "[*]" || step === ".*") next.push(...(Array.isArray(v) ? v : typeof v === "object" ? Object.values(v) : []));
         else if (step.startsWith("[")) next.push(Array.isArray(v) ? v[Number(step.slice(1, -1))] : undefined);
         else next.push(typeof v === "object" ? v[step.slice(1)] : undefined);
@@ -278,6 +292,42 @@ function jsonpathRender(template, root) {
     }
     return values.map(show).join(" ");
   });
+}
+
+// --field-selector for the fields people use: events by the object they are about
+// (involvedObject.name=web), by type or reason; pods by status.phase or spec.nodeName; anything
+// by metadata.name. `=`, `==` and `!=`, joined with commas. A real API server knows a fixed list
+// of fields per resource and refuses the rest with the words below (k3s v1.34.1, 19 Dec 2026).
+const FIELD_SELECTORS = {
+  Event: ["involvedObject.kind", "involvedObject.namespace", "involvedObject.name", "involvedObject.uid", "involvedObject.apiVersion", "involvedObject.fieldPath", "reason", "type", "source", "reportingComponent"],
+  Pod: ["spec.nodeName", "spec.restartPolicy", "spec.schedulerName", "spec.serviceAccountName", "status.phase", "status.podIP"],
+};
+function fieldSelect(list, type, text) {
+  const gv = String(type.apiVersion ?? "v1");
+  const refuse = (why) => new ServerError("BadRequest", `Unable to find "${gv.includes("/") ? gv : "/" + gv}, Resource=${type.resource}" that match label selector "", field selector "${text}": ${why}`);
+  const terms = [];
+  for (const part of String(text).split(",").filter(Boolean)) {
+    const m = /^([^=!]+)(==|=|!=)(.*)$/.exec(part);
+    if (!m) throw refuse(`invalid selector: '${part}'; can't understand '${part}'`);
+    const known = ["metadata.name", "metadata.namespace", ...(FIELD_SELECTORS[type.kind] ?? [])];
+    if (!known.includes(m[1])) throw refuse(`field label not supported: ${m[1]}`);
+    terms.push({ path: m[1].split("."), not: m[2] === "!=", value: m[3] });
+  }
+  const out = list.filter((o) =>
+    terms.every((t) => {
+      let v = o;
+      for (const k of t.path) v = v === undefined || v === null ? undefined : v[k];
+      if (t.path.join(".") === "source") v = o.source?.component;
+      return (String(v ?? "") === t.value) !== t.not;
+    }),
+  );
+  // events come back by name, and an event's name is its object's name plus the time it was
+  // first written: grouped by object, oldest first
+  if (type.kind === "Event") {
+    const seen = firstSeenOrder(out);
+    return seen.sort((a, b) => String(a.involvedObject?.name ?? "").localeCompare(String(b.involvedObject?.name ?? "")));
+  }
+  return out;
 }
 
 async function cmdGet(state, args, io) {
@@ -293,6 +343,7 @@ async function cmdGet(state, args, io) {
       watch: { short: "w", type: "bool" },
       "sort-by": { type: "string" },
       "ignore-not-found": { type: "bool" },
+      "field-selector": { type: "string" },
     },
     "kubectl get",
   );
@@ -331,6 +382,9 @@ async function cmdGet(state, args, io) {
       let list = await listItems(state.cluster, r.type, r.type.namespaced && !allNs ? namespace : undefined);
       if (selector) list = list.filter((o) => matchesSelector(selector, o.metadata?.labels));
       if (r.type.kind === "Event") list = aggregateEvents(list);
+      if (flags["field-selector"]) {
+        list = fieldSelect(list, r.type, flags["field-selector"]);
+      }
       list = sortItems(list, flags["sort-by"]);
       items.push(...list);
     }
@@ -444,7 +498,10 @@ async function describeOne(state, t, obj) {
     // its ReplicaSets, so describe takes it from the newest one.
     const rev = newRS?.metadata?.annotations?.[REVISION];
     const shown = rev && !obj.metadata.annotations?.[REVISION] ? { ...obj, metadata: { ...obj.metadata, annotations: { ...obj.metadata.annotations, [REVISION]: rev } } } : obj;
-    return describeDeployment(shown, old.filter((rs) => (rs.spec?.replicas ?? 0) > 0 || (rs.status?.replicas ?? 0) > 0), newRS, events, now(state));
+    // every old ReplicaSet, the empty ones too, oldest first:
+    // "shop-5c78bd55d (2/2 replicas created), shop-84cb699497 (0/0 replicas created)" (k3s v1.34.1, 19 Dec 2026)
+    const created = (rs) => Date.parse(rs.metadata?.creationTimestamp ?? 0) || 0;
+    return describeDeployment(shown, [...old].sort((a, b) => created(a) - created(b)), newRS, events, now(state));
   }
   if (t.kind === "ReplicaSet") {
     const pods = (await listItems(state.cluster, findType("pods"), obj.metadata.namespace)).filter((p) => (p.metadata?.ownerReferences ?? []).some((r) => r.uid === obj.metadata.uid));

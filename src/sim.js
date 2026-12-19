@@ -80,13 +80,29 @@ export function installCompat(cluster) {
   const archive = archiveFor(cluster);
   // The caller's address of every request, for nginx's access log (see images.js).
   const network = cluster.network;
+  // An address with no port written is port 80 (443 for https). Webernetes 0.6.1 refuses such a
+  // request unless it goes to a Service with exactly one port, and `new URL("http://10.0.0.9:80/")`
+  // drops the default port, so every probe of port 80 and every request to a pod's own address
+  // was "connection refused".
+  if (network?.parseTargetPort) {
+    const origPort = network.parseTargetPort.bind(network);
+    network.parseTargetPort = (url, service) => {
+      if (!url.port && !service) return url.protocol === "https:" ? 443 : 80;
+      return origPort(url, service);
+    };
+  }
   network?.on?.("request", (ev) => {
     const id = ev.request?.header?.["X-Webernetes-Request-Id"]?.[0];
     const origin = ev.chain?.[0];
     if (id === undefined || !origin) return;
     const res = origin.resource;
     let ip;
-    if (origin.type === "pod") {
+    if (ev.request?.header?.["X-Webernetes-Health-Check"]) {
+      // a probe is the kubelet calling from the pod's node, not the pod calling itself
+      const node = res?.spec?.nodeName;
+      for (const [addr, names] of network.nodeNamesByIp ?? []) if (names === node || names?.has?.(node)) ip ??= addr;
+    }
+    if (ip === undefined && origin.type === "pod") {
       const uid = res?.metadata?.uid;
       for (const sb of network.podsBySandboxId?.values?.() ?? []) if (sb.uid === uid) ip = sb.ip;
       ip ??= res?.status?.podIP;

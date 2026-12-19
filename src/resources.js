@@ -164,7 +164,10 @@ export function realEvent(e) {
   if (e?.reason === "Pulled") m = m.replace(/ already present on machine and can be accessed by the pod$/, " already present on machine");
   else if (e?.reason === "Created" && m === "Container created" && container) m = `Created container: ${container}`;
   else if (e?.reason === "Started" && m === "Container started" && container) m = `Started container ${container}`;
-  else if (e?.reason === "Failed") {
+  else if (e?.reason === "Unhealthy") {
+    // a port name no container port carries: the kubelet tries to read it as a number
+    m = m.replace(/state: invalid port number: (.*)$/, (_all, name) => `state: strconv.Atoi: parsing ${JSON.stringify(name)}: invalid syntax`);
+  } else if (e?.reason === "Failed") {
     m = m.replace(
       /failed to pull and unpack image "([^"]+)": failed to resolve reference "([^"]+)": (\S+): not found/,
       (_all, a, b, c) => `failed to pull and unpack image "${containerdImageRef(a)}": failed to resolve reference "${containerdImageRef(b)}": ${containerdImageRef(c)}: not found`,

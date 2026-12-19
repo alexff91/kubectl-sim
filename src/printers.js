@@ -253,6 +253,8 @@ export function rowFor(obj, wide, now) {
 // Webernetes records every occurrence as its own Event (count 1). A real API
 // server's EventCorrelator folds identical events into one with a count and
 // first/last timestamps; we do the same before printing.
+const sec = (t) => Math.floor(ts(t) / 1000);
+
 export function aggregateEvents(events) {
   const groups = new Map();
   for (const e of events) {
@@ -262,17 +264,30 @@ export function aggregateEvents(events) {
     const last = ts(e.lastTimestamp ?? e.firstTimestamp ?? e.eventTime);
     const g = groups.get(key);
     if (!g) {
-      groups.set(key, { ...e, count: e.count || 1, _first: first, _last: last });
+      groups.set(key, { ...e, count: e.count || 1, _first: first, _last: last, _rv: rv(e) });
       continue;
     }
     g.count += e.count || 1;
+    if (rv(e) < g._rv) g._rv = rv(e);
     if (first < g._first) g._first = first;
     if (last > g._last) g._last = last;
   }
-  return [...groups.values()]
-    .map((g) => {
-      const { _first, _last, ...rest } = g;
-      return { ...rest, firstTimestamp: new Date(_first).toISOString(), lastTimestamp: new Date(_last).toISOString() };
+  // _n: the order in which the events were first written (to the millisecond, then as stored)
+  const order = [...groups.values()].sort((a, b) => a._first - b._first || a._rv - b._rv);
+  return order
+    .map((g, n) => {
+      const { _first, _last, _rv, ...rest } = g;
+      return { ...rest, firstTimestamp: new Date(_first).toISOString(), lastTimestamp: new Date(_last).toISOString(), _n: n };
     })
-    .sort((a, b) => ts(a.lastTimestamp) - ts(b.lastTimestamp) || rv(a) - rv(b));
+    // An event's times are kept to the second. Events last seen in the same second stay in the
+    // order they were first seen (Pulled, Created, Started of a restart, then the probe failure
+    // that caused it: k3s v1.34.1, 19 Dec 2026).
+    .sort((a, b) => sec(a.lastTimestamp) - sec(b.lastTimestamp) || sec(a.firstTimestamp) - sec(b.firstTimestamp) || a._n - b._n)
+    .map(({ _n, ...rest }) => { Object.defineProperty(rest, FIRST_SEEN, { value: _n, enumerable: false }); return rest; });
+}
+
+// The same events in the order they were first written (what the API server returns for one object).
+const FIRST_SEEN = Symbol("first seen");
+export function firstSeenOrder(list) {
+  return [...list].sort((a, b) => (a[FIRST_SEEN] ?? 0) - (b[FIRST_SEEN] ?? 0));
 }

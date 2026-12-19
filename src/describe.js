@@ -125,7 +125,9 @@ export function describeProbe(p) {
     const host = p.httpGet.host ?? "";
     const port = portString(p.httpGet.port);
     const hostPort = port ? (host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`) : host;
-    return `http-get ${scheme}://${hostPort}${p.httpGet.path ?? ""} ${attrs}`;
+    // Go's url.URL puts a slash before a path that has none ("healthz" prints as /healthz)
+    const path = p.httpGet.path ?? "";
+    return `http-get ${scheme}://${hostPort}${path && !path.startsWith("/") ? "/" : ""}${path} ${attrs}`;
   }
   if (p.tcpSocket) return `tcp-socket ${p.tcpSocket.host ?? ""}:${portString(p.tcpSocket.port)} ${attrs}`;
   if (p.grpc) return `grpc <pod>:${p.grpc.port} ${p.grpc.service ?? ""} ${attrs}`;

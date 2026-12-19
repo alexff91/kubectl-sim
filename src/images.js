@@ -39,6 +39,78 @@ const NGINX_404 = `<html>\r
 </html>\r
 `;
 
+const NGINX_403 = `<html>\r
+<head><title>403 Forbidden</title></head>\r
+<body>\r
+<center><h1>403 Forbidden</h1></center>\r
+<hr><center>nginx/RELEASE</center>\r
+</body>\r
+</html>\r
+`;
+// The error page the official image ships next to index.html (497 bytes).
+const NGINX_50X = `<!DOCTYPE html>
+<html>
+<head>
+<title>Error</title>
+<style>
+html { color-scheme: light dark; }
+body { width: 35em; margin: 0 auto;
+font-family: Tahoma, Verdana, Arial, sans-serif; }
+</style>
+</head>
+<body>
+<h1>An error occurred.</h1>
+<p>Sorry, the page you are looking for is currently unavailable.<br/>
+Please try again later.</p>
+<p>If you are the system administrator of this resource then you should check
+the error log for details.</p>
+<p><em>Faithfully yours, nginx.</em></p>
+</body>
+</html>
+`;
+const NGINX_ROOT = "/usr/share/nginx/html";
+const KUBELET_MINOR = "1.34";
+
+// `ls DIR` over the container's files: the names directly under DIR, one per line (what ls
+// prints when its output is not a terminal, as under `kubectl exec` without -t).
+function lsBasic(ctx, argv, gnu) {
+  if (argv[0] !== "ls") return undefined;
+  const args = argv.slice(1).filter((a) => !a.startsWith("-"));
+  const dir = (args[0] ?? "/").replace(/\/+$/, "") || "/";
+  const files = [...(ctx.fs.files?.keys?.() ?? [])];
+  if (files.includes(dir)) {
+    ctx.writeStdout(`${args[0]}\n`);
+    return 0;
+  }
+  const prefix = dir === "/" ? "/" : dir + "/";
+  const names = new Set();
+  for (const f of files) if (f.startsWith(prefix)) names.add(f.slice(prefix.length).split("/")[0]);
+  // /tmp is there in every image, and empty until somebody writes to it: no output, exit 0
+  if (names.size === 0 && dir === "/tmp") return 0;
+  if (names.size === 0) {
+    ctx.writeStderr(gnu ? `ls: cannot access '${args[0]}': No such file or directory\n` : `ls: ${args[0]}: No such file or directory\n`);
+    return gnu ? 2 : 1;
+  }
+  ctx.writeStdout([...names].sort().join("\n") + "\n");
+  return 0;
+}
+
+// `rm FILE…`: a file that is not there is an error and exit code 1 unless -f is given
+// (nginx's Debian: "rm: cannot remove '/x': No such file or directory"; busybox:
+// "rm: can't remove '/x': No such file or directory"; k3s v1.34.1, 19 Dec 2026).
+function rmBasic(ctx, argv, gnu) {
+  if (argv[0] !== "rm") return undefined;
+  const force = argv.slice(1).some((a) => /^-[a-zA-Z]*f/.test(a));
+  let code = 0;
+  for (const path of argv.slice(1).filter((a) => !a.startsWith("-"))) {
+    if (ctx.fs.delete(path)) continue;
+    if (force) continue;
+    ctx.writeStderr(gnu ? `rm: cannot remove '${path}': No such file or directory\n` : `rm: can't remove '${path}': No such file or directory\n`);
+    code = 1;
+  }
+  return code;
+}
+
 // Who is calling. A Webernetes HTTP handler gets the request but not the peer address; the
 // network announces every request with its hops, so sim.js notes the caller's IP per request id
 // and the access log reads it here.
@@ -150,8 +222,13 @@ export function nginxImage(version) {
         ctx.writeStdout(`${ctx.pod?.name ?? ""}\n`);
         return 0;
       }
+      const listed = lsBasic(ctx, argv, true) ?? rmBasic(ctx, argv, true);
+      if (listed !== undefined) return listed;
       if (argv[0] !== "nginx") return super.exec(ctx, argv);
       const t = nginxTime(nowMs(ctx));
+      // the two files of the official image; a new container starts with them again
+      ctx.fs.write(`${NGINX_ROOT}/index.html`, NGINX_PAGE);
+      ctx.fs.write(`${NGINX_ROOT}/50x.html`, NGINX_50X);
       ctx.writeStdout(
         "/docker-entrypoint.sh: /docker-entrypoint.d/ is not empty, will attempt to perform configuration\n" +
           "/docker-entrypoint.sh: Configuration complete; ready for start up\n",
@@ -162,16 +239,26 @@ export function nginxImage(version) {
       let requests = 0; // nginx numbers its connections: *1, *2, …
       ctx.listenHttp(80, async (_c, req) => {
         const path = req.url?.pathname ?? "/";
-        const ok = path === "/" || path === "/index.html";
-        const status = ok ? 200 : 404;
-        const body = ok ? NGINX_PAGE : NGINX_404.replace("RELEASE", release);
-        const ua = req.header?.["user-agent"]?.[0] ?? req.header?.["User-Agent"]?.[0] ?? "-";
+        // what is on the container's disk decides: `rm index.html` and / is a directory nginx may
+        // not list (403), `touch healthz` and /healthz answers 200 with nothing in it
+        const file = path.endsWith("/") ? `${NGINX_ROOT}${path}index.html` : `${NGINX_ROOT}${path}`;
+        const found = ctx.fs.read(file);
+        const ok = found !== undefined;
+        const status = ok ? 200 : path.endsWith("/") ? 403 : 404;
+        const body = ok ? found : (status === 403 ? NGINX_403 : NGINX_404).replace("RELEASE", release);
+        // the kubelet names its own version: kube-probe/1.34 on the v1.34 cluster the course was
+        // captured on (Webernetes says 1.36)
+        const probe = req.header?.["X-Webernetes-Health-Check"] !== undefined;
+        const ua = (req.header?.["user-agent"]?.[0] ?? req.header?.["User-Agent"]?.[0] ?? "-").replace(/^kube-probe\/\d+\.\d+$/, `kube-probe/${KUBELET_MINOR}`);
         // $remote_addr is the caller, not this pod
         const peer = callerOf(ctx, req) ?? "-";
         requests++;
         if (!ok) {
-          const host = req.host || req.header?.Host?.[0] || req.url?.host || "";
-          ctx.writeStderr(`${nginxTime(nowMs(ctx))} [error] 30#30: *${requests} open() "/usr/share/nginx/html${path}" failed (2: No such file or directory), client: ${peer}, server: localhost, request: "${req.method} ${path} HTTP/1.1", host: "${host}"\n`);
+          // the kubelet always writes the port into Host ("10.42.0.4:80"); wget leaves out :80
+          let host = req.host || req.header?.Host?.[0] || req.url?.host || "";
+          if (probe && !/:\d+$/.test(host)) host += `:${req.url?.port || 80}`;
+          const what = status === 403 ? `directory index of "${NGINX_ROOT}${path}" is forbidden` : `open() "${NGINX_ROOT}${path}" failed (2: No such file or directory)`;
+          ctx.writeStderr(`${nginxTime(nowMs(ctx))} [error] 30#30: *${requests} ${what}, client: ${peer}, server: localhost, request: "${req.method} ${path} HTTP/1.1", host: "${host}"\n`);
         }
         ctx.writeStdout(`${peer} - - [${accessTime(nowMs(ctx))}] "${req.method} ${path} HTTP/1.1" ${status} ${body.length} "-" "${ua}" "-"\n`);
         return { status, header: { "content-type": ["text/html"] }, body };
@@ -400,8 +487,9 @@ async function busyboxWget(ctx, argv) {
     ctx.writeStderr(`wget: can't open '${file}': File exists\n`);
     return 1;
   }
-  ctx.fs.write(file, body);
-  if (!o.quiet) ctx.writeStderr(`saving to '${file}'\n` + bar(file) + `'${file}' saved\n`);
+  if (file !== "/dev/null") ctx.fs.write(file, body);
+  // an empty answer draws no progress line (seen with -O /dev/null on a 0-byte file, 19 Dec 2026)
+  if (!o.quiet) ctx.writeStderr(`saving to '${file}'\n` + (body.length ? bar(file) : "") + `'${file}' saved\n`);
   return 0;
 }
 
@@ -409,10 +497,19 @@ export class BusyBox extends BaseImage {
   static imageName = "busybox";
   static imageVersion = "1.36";
 
+  // `sleep 3600` (or a shell) as the container's first process has no handler for SIGTERM, and
+  // the kernel does not deliver a signal process 1 has no handler for. So a stop is: SIGTERM,
+  // nothing happens, the grace period (30 s by default) runs out, SIGKILL, exit code 137
+  // (k3s v1.34.1, 19 Dec 2026: a container killed by its liveness probe came back 45 s later
+  // with Last State Error, Exit Code 137).
+  async signalHandler() {}
+
   async exec(ctx, argv) {
     const basic = await shellBasics(this, ctx, argv);
     if (basic !== undefined) return basic;
     if (argv[0] === "wget") return busyboxWget(ctx, argv.slice(1));
+    const listed = lsBasic(ctx, argv, false) ?? rmBasic(ctx, argv, false);
+    if (listed !== undefined) return listed;
     if (argv[0] === "hostname" && argv.length === 1) {
       ctx.writeStdout(`${ctx.pod?.name ?? ctx.pod?.config?.pod?.metadata?.name ?? ""}\n`);
       return 0;
