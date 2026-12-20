@@ -504,6 +504,11 @@ resources` on a Pod. What still differs:
 - A pod with `memory: 128m` never starts on a real node (`ContainerCreating`, `FailedMount …
   no space left on device`: its volumes get the limit as their size). Here it runs; only the
   two warnings at `apply` are real.
+- An image without a tag is pulled again on every start, and the simulator's `Pulled` event then
+  reads `Successfully pulled image "…" in 0ms (0ms including waiting). Image size: 0 bytes.`
+  A real node prints seconds and the image's size (`in 8.554s … Image size: 54541967 bytes`).
+  Give the container `imagePullPolicy: IfNotPresent` or a tag, and the event is the real
+  `Container image "…" already present on machine`.
 - System pods here ask for nothing; on k3s, coredns asks for `100m` and `70Mi`. A simulated
   node's Labels, System Info and start-up events are empty.
 - Changing requests or limits of a running pod is refused with the real first line; the diff a
