@@ -9,6 +9,7 @@ import { TabWriter } from "./tabwriter.js";
 import { since, rfc1123z } from "./duration.js";
 import { formatLabels, formatLabelSelector } from "./selectors.js";
 import { aggregateEvents } from "./printers.js";
+import { podResources, milliCpu, memoryBytes, formatCpu, formatBinary } from "./quantity.js";
 
 const LAST_APPLIED = "kubectl.kubernetes.io/last-applied-configuration";
 const MAX_ANNOTATION_LEN = 140;
@@ -323,6 +324,90 @@ export function describePod(pod, events, now) {
       if (t.tolerationSeconds !== undefined) line += ` for ${t.tolerationSeconds}s`;
       w.write(0, line + "\n");
     });
+  describeEvents(events, w, now);
+  return w.toString();
+}
+
+// describeNode and describeNodeResource of kubectl v1.34. What a simulated node does not have (a
+// lease, most of System Info, the kubelet's start-up events) is printed empty or left out; the
+// tables a learner reads -- Capacity, Allocatable, Non-terminated Pods, Allocated resources -- are
+// computed as kubectl computes them: requests and limits of the pods on the node, each as a whole
+// percentage of the node's allocatable, rounded down.
+export function describeNode(node, pods, events, now) {
+  const w = new PrefixWriter();
+  const m = node.metadata ?? {};
+  const st = node.status ?? {};
+  const roles = Object.keys(m.labels ?? {})
+    .filter((k) => k.startsWith("node-role.kubernetes.io/"))
+    .map((k) => k.slice("node-role.kubernetes.io/".length))
+    .sort();
+  w.write(0, `Name:\t${m.name}\n`);
+  w.write(0, `Roles:\t${roles.length ? roles.join(",") : "<none>"}\n`);
+  printLabelsMultiline(w, "Labels", m.labels);
+  printAnnotationsMultiline(w, "Annotations", m.annotations);
+  w.write(0, `CreationTimestamp:\t${rfc1123z(m.creationTimestamp)}\n`);
+  w.write(0, "Taints:\t<none>\n");
+  w.write(0, `Unschedulable:\t${!!node.spec?.unschedulable}\n`);
+  if ((st.conditions ?? []).length > 0) {
+    w.write(0, "Conditions:\n  Type\tStatus\tLastHeartbeatTime\tLastTransitionTime\tReason\tMessage\n");
+    w.write(1, "----\t------\t-----------------\t------------------\t------\t-------\n");
+    for (const c of st.conditions) w.write(1, `${c.type} \t${c.status} \t${rfc1123z(c.lastHeartbeatTime)} \t${rfc1123z(c.lastTransitionTime)} \t${c.reason ?? ""} \t${c.message ?? ""}\n`);
+  }
+  w.write(0, "Addresses:\n");
+  for (const a of st.addresses ?? []) w.write(1, `${a.type}:\t${a.address}\n`);
+  const list = (title, rl) => {
+    if (!rl || Object.keys(rl).length === 0) return;
+    w.write(0, `${title}:\n`);
+    for (const k of Object.keys(rl).sort()) w.write(1, `${k}:\t${rl[k]}\n`);
+  };
+  list("Capacity", st.capacity);
+  list("Allocatable", st.allocatable);
+  const info = st.nodeInfo ?? {};
+  w.write(0, "System Info:\n");
+  w.write(0, `  Machine ID:\t${info.machineID ?? ""}\n`);
+  w.write(0, `  System UUID:\t${info.systemUUID ?? ""}\n`);
+  w.write(0, `  Boot ID:\t${info.bootID ?? ""}\n`);
+  w.write(0, `  Kernel Version:\t${info.kernelVersion ?? ""}\n`);
+  w.write(0, `  OS Image:\t${info.osImage ?? ""}\n`);
+  w.write(0, `  Operating System:\t${info.operatingSystem ?? ""}\n`);
+  w.write(0, `  Architecture:\t${info.architecture ?? ""}\n`);
+  w.write(0, `  Container Runtime Version:\t${info.containerRuntimeVersion ?? ""}\n`);
+  w.write(0, `  Kubelet Version:\t${info.kubeletVersion ?? ""}\n`);
+  w.write(0, `  Kube-Proxy Version:\t${info.kubeProxyVersion ?? ""}\n`);
+  if (node.spec?.podCIDR) w.write(0, `PodCIDR:\t${node.spec.podCIDR}\n`);
+  if ((node.spec?.podCIDRs ?? []).length) w.write(0, `PodCIDRs:\t${node.spec.podCIDRs.join(",")}\n`);
+  const alloc = { cpu: milliCpu(st.allocatable?.cpu), memory: memoryBytes(st.allocatable?.memory) };
+  const pct = (n, of) => (of > 0 ? Math.trunc((n * 100) / of) : 0);
+  // a pod's own figure is printed as it is written (128M stays 128M); only sums are reformatted
+  const own = (pod, key, res) => {
+    const cs = pod.spec?.containers ?? [];
+    if (cs.length === 1) {
+      const lim = cs[0].resources?.limits ?? {};
+      const v = key === "limits" ? lim[res] : { ...lim, ...(cs[0].resources?.requests ?? {}) }[res];
+      return v === undefined ? "0" : canonicalQuantity(v);
+    }
+    const r = podResources(pod);
+    return res === "cpu" ? formatCpu(key === "limits" ? r.cpuLimit : r.cpuRequest) : formatBinary(key === "limits" ? r.memoryLimit : r.memoryRequest);
+  };
+  w.write(0, `Non-terminated Pods:\t(${pods.length} in total)\n`);
+  w.write(1, "Namespace\tName\t\tCPU Requests\tCPU Limits\tMemory Requests\tMemory Limits\tAge\n");
+  w.write(1, "---------\t----\t\t------------\t----------\t---------------\t-------------\t---\n");
+  const total = { cpuRequest: 0, cpuLimit: 0, memoryRequest: 0, memoryLimit: 0 };
+  for (const pod of pods) {
+    const r = podResources(pod);
+    for (const k of Object.keys(total)) total[k] += r[k];
+    w.write(
+      1,
+      `${pod.metadata.namespace}\t${pod.metadata.name}\t\t${own(pod, "requests", "cpu")} (${pct(r.cpuRequest, alloc.cpu)}%)\t${own(pod, "limits", "cpu")} (${pct(r.cpuLimit, alloc.cpu)}%)\t${own(pod, "requests", "memory")} (${pct(r.memoryRequest, alloc.memory)}%)\t${own(pod, "limits", "memory")} (${pct(r.memoryLimit, alloc.memory)}%)\t${since(pod.metadata.creationTimestamp, now)}\n`,
+    );
+  }
+  w.write(0, "Allocated resources:\n  (Total limits may be over 100 percent, i.e., overcommitted.)\n");
+  w.write(1, "Resource\tRequests\tLimits\n");
+  w.write(1, "--------\t--------\t------\n");
+  w.write(1, `cpu\t${formatCpu(total.cpuRequest)} (${pct(total.cpuRequest, alloc.cpu)}%)\t${formatCpu(total.cpuLimit)} (${pct(total.cpuLimit, alloc.cpu)}%)\n`);
+  w.write(1, `memory\t${formatBinary(total.memoryRequest)} (${pct(total.memoryRequest, alloc.memory)}%)\t${formatBinary(total.memoryLimit)} (${pct(total.memoryLimit, alloc.memory)}%)\n`);
+  w.write(1, "ephemeral-storage\t0 (0%)\t0 (0%)\n");
+  for (const k of Object.keys(st.allocatable ?? {}).filter((x) => x.startsWith("hugepages-")).sort()) w.write(1, `${k}\t0 (0%)\t0 (0%)\n`);
   describeEvents(events, w, now);
   return w.toString();
 }

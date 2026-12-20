@@ -1,3 +1,6 @@
+import { quantityValue, quantityError } from "./quantity.js";
+import { canonicalQuantity } from "./describe.js";
+
 // The few API-server validations a learner hits first. Webernetes stores
 // what it is given; a real API server rejects these with the messages below
 // (k8s.io/kubernetes/pkg/apis/apps/validation, pkg/apis/core/validation).
@@ -48,9 +51,84 @@ function podSpecErrors(spec, path) {
         if (!ref.key) errs.push(`${p}.env[${j}].valueFrom.${kind}.key: Required value`);
       }
     });
+    errs.push(...resourceErrors(c.resources, `${p}.resources`));
     for (const kind of ["livenessProbe", "readinessProbe", "startupProbe"]) errs.push(...probeErrors(c[kind], `${p}.${kind}`, kind));
   });
   return errs;
+}
+
+// Requests and limits as the API server checks them (ValidateContainerResourceRequirements; every
+// message captured on k3s v1.34.1, 20 Dec 2026): a known resource name, nothing negative, and no
+// request above its limit.
+const CONTAINER_RESOURCES = /^(cpu|memory|ephemeral-storage|hugepages-.+)$/;
+function resourceErrors(resources, path) {
+  const errs = [];
+  if (!resources || typeof resources !== "object") return errs;
+  const lim = resources.limits ?? {};
+  const req = resources.requests ?? {};
+  for (const [key, list] of [
+    ["limits", lim],
+    ["requests", req],
+  ]) {
+    for (const name of Object.keys(list).sort()) {
+      const at = `${path}.${key}[${name}]`;
+      if (!CONTAINER_RESOURCES.test(name) && !name.includes("/")) {
+        errs.push(`${at}: Invalid value: "${name}": must be a standard resource type or fully qualified`);
+        errs.push(`${at}: Invalid value: "${name}": must be a standard resource for containers`);
+        continue;
+      }
+      if ((quantityValue(list[name]) ?? 0) < 0) errs.push(`${at}: Invalid value: "${list[name]}": must be greater than or equal to 0`);
+    }
+  }
+  for (const name of Object.keys(req).sort()) {
+    if (!(name in lim)) continue;
+    const r = quantityValue(req[name]);
+    const l = quantityValue(lim[name]);
+    if (r !== undefined && l !== undefined && r > l) {
+      errs.push(`${path}.requests: Invalid value: "${req[name]}": must be less than or equal to ${name} limit of ${canonicalQuantity(lim[name])}`);
+    }
+  }
+  return errs;
+}
+
+// What the API server only warns about, printed by kubectl before "created": memory in
+// thousandths of a byte (`128m`, where 128Mi or 128M was meant). k3s v1.34.1, 20 Dec 2026.
+export function resourceWarnings(obj) {
+  const out = [];
+  const [spec, path] = obj?.kind === "Pod" ? [obj.spec, "spec"] : obj?.kind === "Deployment" || obj?.kind === "ReplicaSet" ? [obj.spec?.template?.spec, "spec.template.spec"] : [];
+  (Array.isArray(spec?.containers) ? spec.containers : []).forEach((c, i) => {
+    const lim = c?.resources?.limits ?? {};
+    const req = { ...lim, ...(c?.resources?.requests ?? {}) };
+    for (const [key, list] of [
+      ["limits", lim],
+      ["requests", req],
+    ]) {
+      const v = quantityValue(list.memory);
+      if (v !== undefined && !Number.isInteger(v)) out.push(`${path}.containers[${i}].resources.${key}[memory]: fractional byte value "${list.memory}" is invalid, must be an integer`);
+    }
+  });
+  return out;
+}
+
+function containersOf(obj) {
+  const spec = obj?.kind === "Pod" ? obj.spec : obj?.kind === "Deployment" || obj?.kind === "ReplicaSet" ? obj.spec?.template?.spec : undefined;
+  return Array.isArray(spec?.containers) ? spec.containers : [];
+}
+
+// The first quantity that cannot be read at all ("128MB", "128 Mi"): the object is refused before
+// any validation. Returns the API server's text, or undefined.
+export function quantityDecodeError(obj) {
+  for (const c of containersOf(obj)) {
+    for (const key of ["limits", "requests"]) {
+      const list = c?.resources?.[key];
+      if (!list || typeof list !== "object") continue;
+      for (const v of Object.values(list)) {
+        const e = quantityError(v);
+        if (e) return e;
+      }
+    }
+  }
+  return undefined;
 }
 
 // A probe as the API server checks it (pkg/apis/core/validation validateProbe; every message
@@ -133,6 +211,10 @@ function unknownEnvFields(spec, path) {
     (Array.isArray(c?.envFrom) ? c.envFrom : []).forEach((e, j) => {
       for (const k of Object.keys(e ?? {})) if (!ENV_FROM_FIELDS.includes(k)) out.push(`${path}.containers[${i}].envFrom[${j}].${k}`);
     });
+    // `limit:` for limits, `request:` for requests (k3s v1.34.1, 20 Dec 2026)
+    if (c?.resources && typeof c.resources === "object") {
+      for (const k of Object.keys(c.resources)) if (!["claims", "limits", "requests"].includes(k)) out.push(`${path}.containers[${i}].resources.${k}`);
+    }
   });
   return out;
 }
@@ -159,7 +241,7 @@ export function decodeError(obj) {
       for (const e of Array.isArray(c?.env) ? c.env : []) if (jsonType(e?.value)) return `json: cannot unmarshal ${jsonType(e.value)} into Go struct field EnvVar.spec.containers.env.value of type string`;
     }
   }
-  return undefined;
+  return quantityDecodeError(obj);
 }
 
 // Where Go's base64.StdEncoding gives up, as in "illegal base64 data at input byte 4": at a

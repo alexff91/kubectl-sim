@@ -4,6 +4,8 @@
 // a container that sets a limit but no request gets request = limit, which
 // is what makes a pod with only limits "Guaranteed".
 
+import { canonicalQuantity } from "./describe.js";
+
 function defaultProbe(p) {
   if (!p) return;
   p.timeoutSeconds ??= 1;
@@ -13,13 +15,27 @@ function defaultProbe(p) {
   if (p.httpGet) p.httpGet.scheme ??= "HTTP";
 }
 
-function defaultContainer(c) {
+// The API server stores a quantity in its canonical form: 0.1 -> 100m, 1000m -> 1, 0.5Gi -> 512Mi,
+// 1024Mi -> 1Gi; 128M and 1G stay as written (k3s v1.34.1, 20 Dec 2026).
+function canonicalResources(r) {
+  for (const key of ["limits", "requests"]) {
+    const list = r?.[key];
+    if (!list || typeof list !== "object") continue;
+    for (const k of Object.keys(list)) list[k] = canonicalQuantity(list[k]);
+  }
+}
+
+function defaultContainer(c, inPod = true) {
   const tag = /:([^/:]+)$/.exec(c.image ?? "")?.[1];
   c.imagePullPolicy ??= !tag || tag === "latest" ? "Always" : "IfNotPresent";
   c.terminationMessagePath ??= "/dev/termination-log";
   c.terminationMessagePolicy ??= "File";
   c.resources ??= {};
-  const lim = c.resources.limits;
+  canonicalResources(c.resources);
+  // Only in a Pod: a Deployment's template keeps what was written. `kubectl get deploy -o
+  // jsonpath` of a template with only limits prints only limits; its pods have both
+  // (k3s v1.34.1, 20 Dec 2026).
+  const lim = inPod ? c.resources.limits : undefined;
   if (lim && Object.keys(lim).length) {
     c.resources.requests = { ...lim, ...(c.resources.requests ?? {}) };
   }
@@ -29,9 +45,9 @@ function defaultContainer(c) {
   defaultProbe(c.startupProbe);
 }
 
-export function defaultPodSpec(spec) {
+export function defaultPodSpec(spec, inPod = true) {
   if (!spec) return;
-  for (const c of spec.containers ?? []) defaultContainer(c);
+  for (const c of spec.containers ?? []) defaultContainer(c, inPod);
   spec.restartPolicy ??= "Always";
   spec.dnsPolicy ??= "ClusterFirst";
   spec.schedulerName ??= "default-scheduler";
@@ -48,7 +64,7 @@ export function applyDefaults(obj) {
     case "ReplicaSet":
       if (obj.spec) {
         obj.spec.replicas ??= 1;
-        defaultPodSpec(obj.spec.template?.spec);
+        defaultPodSpec(obj.spec.template?.spec, false);
       }
       break;
     case "Service":

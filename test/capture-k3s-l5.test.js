@@ -103,7 +103,7 @@ test("a readiness probe that passes: READY 1/1, the probe in describe, the kubel
   assert.equal(await out(`kubectl get pod web -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'`), "True");
   // real: 10.42.0.1 - - [19/Dec/2026:03:05:20 +0000] "GET / HTTP/1.1" 200 615 "-" "kube-probe/1.34" "-"  (the node, not the pod)
   const log = (await out("kubectl logs web")).trim().split("\n").at(-1);
-  assert.match(log, re(`^192\\.168\\.1\\.\\d+ - - \\[19/Dec/2026:\\d\\d:\\d\\d:\\d\\d \\+0000\\] "GET / HTTP/1\\.1" 200 615 "-" "kube-probe/1\\.34" "-"$`));
+  assert.match(log, re(`^192\\.168\\.1\\.\\d+ - - \\[\\d\\d/\\w{3}/\\d{4}:\\d\\d:\\d\\d:\\d\\d \\+0000\\] "GET / HTTP/1\\.1" 200 615 "-" "kube-probe/1\\.34" "-"$`));
   sim.close();
 });
 

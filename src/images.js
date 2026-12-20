@@ -508,6 +508,19 @@ export class BusyBox extends BaseImage {
     const basic = await shellBasics(this, ctx, argv);
     if (basic !== undefined) return basic;
     if (argv[0] === "wget") return busyboxWget(ctx, argv.slice(1));
+    // `tail /dev/zero` never finds a line end, so it keeps everything it reads: a memory leak in
+    // four words. Under a memory limit the kernel kills it within a second, and it had printed
+    // nothing (k3s v1.34.1, 20 Dec 2026: OOMKilled, exit code 137, started and finished in the
+    // same second, an empty log). Without a limit it would take the node's memory; here it just
+    // keeps running.
+    if (argv[0] === "tail" && argv[1] === "/dev/zero" && argv.length === 2) {
+      if (memoryLimitBytes(ctx) !== undefined) {
+        await ctx.sleep(400);
+        markOOMKilled(ctx);
+        return 137;
+      }
+      return await ctx.waitUntilKilled();
+    }
     const listed = lsBasic(ctx, argv, false) ?? rmBasic(ctx, argv, false);
     if (listed !== undefined) return listed;
     if (argv[0] === "hostname" && argv.length === 1) {
@@ -518,8 +531,76 @@ export class BusyBox extends BaseImage {
   }
 }
 
+// stress-ng sizes: K, M, G as powers of 1024 (its own convention), a bare number is bytes.
+function stressNgBytes(s) {
+  const m = /^(\d+)([bBkKmMgG]?)$/.exec(String(s ?? ""));
+  if (!m) return undefined;
+  return Number(m[1]) * { "": 1, b: 1, k: 1024, m: 1024 ** 2, g: 1024 ** 3 }[m[2].toLowerCase()];
+}
+
+// ghcr.io/colinianking/stress-ng, the tool's own image, built for amd64 and arm64 (polinux/stress
+// is amd64 only: on an arm64 node it dies with "exec format error", 20 Dec 2026). Its entrypoint
+// is stress-ng, so a pod gives only args:
+//   args: ["--vm", "1", "--vm-bytes", "250M"]   one worker that fills 250 MB and keeps it
+//   args: ["--cpu", "1"]                        one worker that spins a core
+// Checked on k3s v1.34.1, 20 Dec 2026: with --vm-bytes above the container's memory limit the
+// whole container is killed (OOMKilled, exit code 137, started and finished in the same second)
+// and restarted into CrashLoopBackOff; under the limit it runs. A CPU worker over its CPU limit
+// is slowed down, never killed. The real log has two more lines, from the worker, with numbers
+// of the machine it ran on ("using 250MB per stressor instance (total 250MB of 260.07MB
+// available memory)"); only the two lines of process 1 are printed here.
+export class StressNgImage extends BaseImage {
+  static imageName = "ghcr.io/colinianking/stress-ng";
+  static imageVersion = "latest";
+  defaultCommand = ["stress-ng"];
+
+  async exec(ctx, argv) {
+    const args = argv[0] === "stress-ng" ? argv.slice(1) : argv[0]?.startsWith("-") ? argv : null;
+    if (args === null) return super.exec(ctx, argv);
+    const get = (...names) => {
+      for (const n of names) {
+        const i = args.indexOf(n);
+        if (i >= 0) return args[i + 1];
+      }
+      return undefined;
+    };
+    const vm = Number(get("--vm", "-m") ?? 0);
+    const cpu = Number(get("--cpu", "-c") ?? 0);
+    const timeout = get("--timeout", "-t");
+    if (vm + cpu === 0) {
+      ctx.writeStdout("stress-ng: info:  [1] no stress workers invoked\n");
+      return 0;
+    }
+    const bytesArg = get("--vm-bytes");
+    const bytes = bytesArg === undefined ? 256 * 1024 ** 2 : stressNgBytes(bytesArg);
+    if (vm > 0 && bytes === undefined) {
+      ctx.writeStderr(`stress-ng: error: [1] Value ${bytesArg} is an invalid size\n`);
+      return 1;
+    }
+    if (!timeout) ctx.writeStdout("stress-ng: info:  [1] defaulting to a 1 day run per stressor\n");
+    // the workers in the order they were asked for
+    const hogs = [];
+    for (const a of args) {
+      if ((a === "--cpu" || a === "-c") && cpu) hogs.push(`${cpu} cpu`);
+      if ((a === "--vm" || a === "-m") && vm) hogs.push(`${vm} vm`);
+    }
+    ctx.writeStdout(`stress-ng: info:  [1] dispatching hogs: ${hogs.join(", ")}\n`);
+    const limit = memoryLimitBytes(ctx);
+    if (vm > 0 && limit !== undefined && bytes * vm > limit) {
+      await ctx.sleep(400);
+      markOOMKilled(ctx);
+      return 137;
+    }
+    if (timeout) {
+      await ctx.sleep(Number(String(timeout).replace(/s$/, "")) * 1000);
+      return 0;
+    }
+    return await ctx.waitUntilKilled();
+  }
+}
+
 export const NGINX_VERSIONS = ["1.25", "1.26", "1.27"];
 
 export function courseImages() {
-  return [...NGINX_VERSIONS.map(nginxImage), StressImage, BusyBox];
+  return [...NGINX_VERSIONS.map(nginxImage), StressImage, StressNgImage, BusyBox];
 }

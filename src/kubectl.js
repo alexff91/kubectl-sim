@@ -23,13 +23,14 @@ import {
   encodeBase64,
 } from "./resources.js";
 import { headers, rowFor, aggregateEvents, firstSeenOrder } from "./printers.js";
-import { describePod, describeDeployment, describeReplicaSet, describeService, describeEndpointSlice, SIM_PREFIX } from "./describe.js";
+import { describePod, describeDeployment, describeReplicaSet, describeService, describeEndpointSlice, describeNode, canonicalQuantity, SIM_PREFIX } from "./describe.js";
 import { installCompat, advance, containerLog, settle } from "./sim.js";
 import { createMemoryFs } from "./vfs.js";
-import { validate, unknownFields, decodeError } from "./validate.js";
+import { validate, unknownFields, decodeError, resourceWarnings } from "./validate.js";
+import { quantityError } from "./quantity.js";
 import { applyDefaults } from "./defaults.js";
 
-export const VERSION = "0.1.5";
+export const VERSION = "0.1.6";
 const LAST_APPLIED = "kubectl.kubernetes.io/last-applied-configuration";
 const REVISION = "deployment.kubernetes.io/revision";
 const CHANGE_CAUSE = "kubernetes.io/change-cause";
@@ -69,10 +70,20 @@ export function createKubectl(cluster, options = {}) {
   };
 
   async function run(line) {
+    // `parts` keeps the order the lines were written in: a warning on stderr comes before the
+    // "created" on stdout, as in a terminal.
     const out = { stdout: "", stderr: "", code: 0 };
+    // not enumerable: a result still deep-equals { stdout, stderr, code }
+    Object.defineProperty(out, "parts", { value: [], enumerable: false });
+    const part = (fd, s) => {
+      if (!s) return;
+      const last = out.parts.at(-1);
+      if (last && last.fd === fd) last.text += s;
+      else out.parts.push({ fd, text: s });
+    };
     const io = {
-      out: (s) => (out.stdout += s),
-      err: (s) => (out.stderr += s),
+      out: (s) => ((out.stdout += s), part(1, s)),
+      err: (s) => ((out.stderr += s), part(2, s)),
     };
     try {
       let args = Array.isArray(line) ? [...line] : tokenize(String(line));
@@ -330,6 +341,31 @@ function fieldSelect(list, type, text) {
   return out;
 }
 
+// -o custom-columns=HEADER:.path.to.field,HEADER2:.other — one column per pair, `<none>` where an
+// object has no such field (kubectl v1.34.1, 20 Dec 2026).
+function customColumns(spec) {
+  if (spec === "") throw new CmdError("custom-columns format specified but no custom columns given");
+  return spec.split(",").map((part) => {
+    const colon = part.indexOf(":");
+    if (colon < 0) throw new CmdError(`unexpected custom-columns spec: ${part}, expected <header>:<json-path-expr>`);
+    return { header: part.slice(0, colon), path: part.slice(colon + 1) };
+  });
+}
+
+function columnValue(obj, path) {
+  let cur = obj;
+  const expr = path.replace(/^\{|\}$/g, "").replace(/^\./, "");
+  for (const step of expr.split(".").filter(Boolean)) {
+    const m = /^([^[\]]*)((?:\[\d+\])*)$/.exec(step);
+    if (!m) return "<none>";
+    if (m[1]) cur = cur?.[m[1]];
+    for (const idx of m[2].matchAll(/\[(\d+)\]/g)) cur = cur?.[Number(idx[1])];
+    if (cur === undefined || cur === null) return "<none>";
+  }
+  if (cur === undefined || cur === null) return "<none>";
+  return typeof cur === "object" ? JSON.stringify(cur) : String(cur);
+}
+
 async function cmdGet(state, args, io) {
   const { flags, positional } = parseFlags(
     args,
@@ -357,7 +393,8 @@ async function cmdGet(state, args, io) {
   const format = flags.output ?? "";
   if (format === "jsonpath") throw new CmdError("template format specified but no template given");
   const template = format.startsWith("jsonpath=") ? format.slice("jsonpath=".length) : null;
-  if (template === null && !["", "wide", "yaml", "json", "name"].includes(format)) {
+  const columns = format.startsWith("custom-columns=") ? customColumns(format.slice("custom-columns=".length)) : null;
+  if (template === null && columns === null && !["", "wide", "yaml", "json", "name"].includes(format)) {
     throw new CmdError(`unable to match a printer suitable for the output format "${format}", allowed formats are: json,name,wide,yaml`);
   }
   if (template !== null) jsonpathCheck(template);
@@ -398,7 +435,13 @@ async function cmdGet(state, args, io) {
     if (all.length || !single) io.out(jsonpathRender(template, single ? toOutput(all[0]) : { apiVersion: "v1", items: all.map(toOutput), kind: "List", metadata: { resourceVersion: "" } }));
     return errors.length ? 1 : 0;
   }
-  if (format === "yaml" || format === "json") {
+  if (columns !== null) {
+    if (all.length) {
+      const rows = flags["no-headers"] ? [] : [columns.map((c) => c.header)];
+      for (const o of all) rows.push(columns.map((c) => columnValue(toOutput(o), c.path)));
+      io.out(kubectlTable(rows));
+    }
+  } else if (format === "yaml" || format === "json") {
     const single = reqs.length === 1 && reqs[0].names?.length === 1 && all.length === 1;
     if (all.length || !single) io.out(printObjects(all, format, single));
   } else if (format === "name") {
@@ -515,6 +558,11 @@ async function describeOne(state, t, obj) {
     return describeService(obj, slices, events, now(state));
   }
   if (t.kind === "EndpointSlice") return describeEndpointSlice(obj, events, now(state));
+  if (t.kind === "Node") {
+    // every pod on the node that has not finished, all namespaces, by namespace and name
+    const pods = (await listItems(state.cluster, findType("pods"), undefined)).filter((p) => p.spec?.nodeName === obj.metadata.name && p.status?.phase !== "Succeeded" && p.status?.phase !== "Failed");
+    return describeNode(obj, pods, events, now(state));
+  }
   // Generic describer: metadata and the object as YAML.
   const lines = [`Name:         ${obj.metadata.name}\n`];
   if (t.namespaced) lines.push(`Namespace:    ${obj.metadata.namespace}\n`);
@@ -665,6 +713,9 @@ async function cmdLogs(state, args, io) {
   }
   if (positional.length > 1 && !flags.container) flags.container = positional[1];
   const cname = pickContainer(pod, flags.container, io);
+  // a pod the scheduler has not placed has no container anywhere: kubectl prints nothing and
+  // exits 0 (k3s v1.34.1, 20 Dec 2026)
+  if (!pod.spec?.nodeName && !flags.previous) return 0;
   const cs = (pod.status?.containerStatuses ?? []).find((s) => s.name === cname);
   const podName = pod.metadata.name;
   let id;
@@ -684,6 +735,10 @@ async function cmdLogs(state, args, io) {
     }
   }
   const log = containerLog(state.cluster, rawContainerId(id));
+  // Not modelled: for `tail /dev/zero`, killed for memory in the second it started, a real
+  // `logs --previous` printed "unable to retrieve container logs for containerd://<id>" (k3s
+  // v1.34.1, 20 Dec 2026). An empty log alone is not the cause: a `sleep` killed after a minute
+  // gave an empty answer (19 Dec 2026). Here both are empty.
   let lines = [];
   for (const e of log?.entries ?? []) {
     const parts = e.text.split(/(?<=\n)/);
@@ -958,6 +1013,7 @@ async function applyOrCreateFiles(state, flags, io, mode) {
         continue;
       }
     }
+    if (verb !== "unchanged" && flags["dry-run"] !== "client") for (const note of resourceWarnings(desired)) io.err(`Warning: ${note}\n`);
     if (flags.output === "name") io.out(`${kindString(t)}/${name}\n`);
     else io.out(`${kindString(t)}/${name} ${verb}${dryRun ? ` (${flags["dry-run"] === "server" ? "server dry run" : "dry run"})` : ""}\n`);
   }
@@ -1347,7 +1403,8 @@ async function cmdScale(state, args, io) {
 
 async function cmdSet(state, args, io) {
   const [sub, ...rest] = args;
-  if (sub !== "image") throw new CmdError(`kubectl-sim supports "set image" only`);
+  if (sub === "resources") return cmdSetResources(state, rest, io);
+  if (sub !== "image") throw new CmdError(`kubectl-sim supports "set image" and "set resources" only`);
   const { flags, positional } = parseFlags(rest, { ...NS_FLAGS }, "kubectl set image");
   const pairs = positional.filter((p) => p.includes("="));
   const targets = positional.filter((p) => !p.includes("="));
@@ -1367,6 +1424,60 @@ async function cmdSet(state, args, io) {
   });
   io.out(`${kindString(t)}/${name} image updated\n`);
   return 0;
+}
+
+// kubectl set resources TYPE NAME [-c container] --limits=cpu=200m,memory=128Mi --requests=...
+// Every line it prints was captured on k3s v1.34.1, 20 Dec 2026. What is named is replaced, what
+// is not named stays; nothing is printed when nothing changes; a change of the pod template is a
+// rollout like any other.
+async function cmdSetResources(state, rest, io) {
+  const { flags, positional } = parseFlags(rest, { ...NS_FLAGS, limits: { type: "string" }, requests: { type: "string" }, containers: { short: "c", type: "string" } }, "kubectl set resources");
+  const { t, name } = singleTarget(positional, "set resources");
+  if (!flags.limits && !flags.requests) throw new CmdError("you must specify an update to requests or limits (in the form of --requests/--limits)");
+  const parse = (text) => {
+    const out = {};
+    for (const pair of String(text ?? "").split(",").filter(Boolean)) {
+      const eq = pair.indexOf("=");
+      if (eq < 1) throw new CmdError(`Invalid argument syntax ${pair}, expected <resource>=<value>`);
+      const bad = quantityError(pair.slice(eq + 1));
+      if (bad) throw new CmdError(bad);
+      out[pair.slice(0, eq)] = canonicalQuantity(pair.slice(eq + 1));
+    }
+    return out;
+  };
+  const limits = parse(flags.limits);
+  const requests = parse(flags.requests);
+  const namespace = ns(state, flags);
+  const live = await readOrNotFound(state, t, namespace, name);
+  const specOf = (obj) => (t.kind === "Pod" ? obj.spec : obj.spec?.template?.spec);
+  const change = (obj) => {
+    const wanted = flags.containers ?? "*";
+    const targets = (specOf(obj)?.containers ?? []).filter((c) => wanted === "*" || c.name === wanted);
+    if (targets.length === 0) throw new CmdError(`unable to find container named ${wanted}`);
+    for (const c of targets) {
+      c.resources ??= {};
+      if (Object.keys(limits).length) c.resources.limits = { ...(c.resources.limits ?? {}), ...limits };
+      if (Object.keys(requests).length) c.resources.requests = { ...(c.resources.requests ?? {}), ...requests };
+    }
+  };
+  const next = structuredClone(live);
+  change(next);
+  if (canonicalJson(specOf(next)) === canonicalJson(specOf(live))) return 0;
+  const group = t.apiVersion.includes("/") ? "." + t.apiVersion.split("/")[0] : "";
+  // a running pod's resources cannot be changed this way; the API server also prints a diff of the two specs
+  if (t.kind === "Pod") throw new CmdError(`failed to patch resources update to pod template Pod "${name}" is invalid: ${POD_UPDATE_FORBIDDEN}`);
+  const invalid = validate(next);
+  if (invalid) throw new CmdError(`failed to patch resources update to pod template ${t.kind}${group} "${name}" is invalid: ${invalid}`);
+  await updateWithRetry(state, t, namespace, name, change);
+  io.out(`${kindString(t)}/${name} resource requirements updated\n`);
+  await letControllersReact();
+  return 0;
+}
+
+// `kubectl top` reads the Metrics API, which is metrics-server, an add-on. A cluster without it
+// (k3s started with --disable metrics-server, 20 Dec 2026) answers this; so does the simulator.
+async function cmdTop() {
+  throw new CmdError("Metrics API not available");
 }
 
 async function cmdExpose(state, args, io) {
@@ -1524,8 +1635,9 @@ async function cmdDelete(state, args, io) {
   const deleted = [];
   for (const { t, name, namespace: n, path } of targets) {
     try {
-      const uid = (await t.read(state.cluster, n, name).catch(() => null))?.metadata?.uid;
-      await t.del(state.cluster, n, name);
+      const live = await t.read(state.cluster, n, name).catch(() => null);
+      const uid = live?.metadata?.uid;
+      await t.del(state.cluster, n, name, live);
       if (uid && (t.kind === "Deployment" || t.kind === "ReplicaSet")) await cascade(state, n, uid);
       deleted.push({ t, name, namespace: n, uid });
       const op = flags.force && force ? "force deleted" : "deleted";
@@ -1557,7 +1669,7 @@ async function cascade(state, namespace, uid) {
     for (const o of items) {
       if (!(o.metadata?.ownerReferences ?? []).some((ref) => ref.uid === uid)) continue;
       const childUid = o.metadata.uid;
-      await t.del(state.cluster, namespace, o.metadata.name).catch((e) => {
+      await t.del(state.cluster, namespace, o.metadata.name, o).catch((e) => {
         if (!isNotFound(e)) throw e;
       });
       if (r === "replicasets") await cascade(state, namespace, childUid);
@@ -1746,6 +1858,8 @@ async function cmdExec(state, args, io) {
   if (positional.length === 0) throw new CmdError("expected 'exec (POD | TYPE/NAME) [-c CONTAINER] [flags] -- COMMAND [args...]'.\nPOD or TYPE/NAME is a required argument for the exec command");
   const namespace = ns(state, flags);
   const pod = await podForTarget(state, positional[0], namespace, { ...io, err() {} });
+  // no node has taken the pod, so there is no kubelet to ask (k3s v1.34.1, 20 Dec 2026)
+  if (!pod.spec?.nodeName) throw new ServerError("BadRequest", `pod ${pod.metadata.name} does not have a host assigned`);
   const cname = pickContainer(pod, flags.container, io);
   const cs = (pod.status?.containerStatuses ?? []).find((s) => s.name === cname);
   if (!cs?.state?.running) {
@@ -1827,6 +1941,7 @@ const COMMANDS = {
   run: cmdRun,
   scale: cmdScale,
   set: cmdSet,
+  top: cmdTop,
   expose: cmdExpose,
   delete: cmdDelete,
   rollout: cmdRollout,

@@ -13,7 +13,7 @@ const r = await kubectl.run("kubectl get pods -o wide");
 
 It was written for the hands-on levels of the
 [dfd.academy Kubernetes course](https://dfd.academy/courses/#kubernetes): Pods,
-Deployments, Services, ConfigMaps and Secrets, probes, requests and limits,
+Deployments, Services, ConfigMaps and Secrets, probes, requests and limits (and a scheduler that counts them),
 rollouts and rollbacks, and the classic broken-pod drills — `CrashLoopBackOff`,
 `OOMKilled`, `describe`, `logs --previous`, events. It runs the same in Node and in
 a browser page, and the cluster clock can be paused and stepped, so a lesson (or
@@ -139,13 +139,15 @@ Prefix `kubectl` or `k` is optional. Every command takes `-n/--namespace`.
 | Command | Flags and forms |
 |---|---|
 | `get` | pods/po, deployments/deploy, replicasets/rs, services/svc, endpointslices, endpoints/ep, configmaps/cm, secrets, namespaces/ns, nodes/no, events/ev, `all`; several types at once (`get deploy,svc`), `TYPE/NAME`; `-A`, `-l`, `-o wide\|yaml\|json\|name`, `-o jsonpath='{.data.KEY}'` (fields, `[N]`, `[*]`, `[?(@.type=="Ready")]`, quoted text), `--field-selector` (events by `involvedObject.name`, `type`, `reason`; pods by `status.phase`, `spec.nodeName`; anything by `metadata.name`), `--show-labels`, `--no-headers`, `--sort-by`, `--ignore-not-found` |
-| `describe` | pod, deployment, replicaset, service, endpointslice with the real layout; other kinds with a generic one; `-l`, `-A` |
+| `describe` | pod, deployment, replicaset, service, endpointslice, node with the real layout; other kinds with a generic one; `-l`, `-A` |
 | `logs` | `POD`, `deploy/NAME`, `-c`, `-p/--previous`, `--tail`, `--timestamps` |
 | `apply` | `-f FILE`, `-f DIR` (with `-R`), multi-document YAML or JSON, `List`; `--dry-run=client`, `-o yaml\|json\|name`; created / configured / unchanged |
 | `create` | `-f FILE`; `deployment NAME --image --replicas --port`; `namespace`; `configmap NAME --from-literal --from-file --from-env-file`; `secret generic NAME --from-literal --from-file --from-env-file`; `--dry-run=client -o yaml` |
 | `run` | `NAME --image`, `--restart`, `--port`, `--env`, `--labels`, `--command -- ...`, `--dry-run=client -o yaml` |
 | `scale` | `deployment/NAME --replicas`, `--current-replicas` |
 | `set image` | `deployment/NAME CONTAINER=IMAGE` |
+| `set resources` | `deployment NAME` or `deployment/NAME`, `--limits=cpu=200m,memory=128Mi`, `--requests=...`, `-c CONTAINER` |
+| `top` | answers `error: Metrics API not available`, as a cluster without metrics-server does |
 | `expose` | `deployment NAME` or `pod NAME`, `--port`, `--target-port`, `--type ClusterIP\|NodePort`, `--name`, `--selector`, `--dry-run=client -o yaml` |
 | `delete` | `TYPE NAME...`, `TYPE/NAME`, `-f`, `-l`, `--all`, `-A`, `--force --grace-period=0`, `--wait=false`, `--ignore-not-found` |
 | `rollout` | `status` (`--timeout`, `--watch=false`), `history` (`--revision`), `undo` (`--to-revision`), `restart` |
@@ -195,7 +197,16 @@ own (`busybox:1.36`, `hashicorp/http-echo:1.0`, `crccheck/hello-world:1.0`,
   [Assign Memory Resources](https://kubernetes.io/docs/tasks/configure-pod-container/assign-memory-resource/).
   `stress --vm 1 --vm-bytes 250M` under a `100Mi` limit is killed: exit code 137,
   reason `OOMKilled`, restarts with back-off into `CrashLoopBackOff`. Under the
-  limit it keeps running.
+  limit it keeps running. The image exists for amd64 only: on an arm64 node the real
+  one dies with `exec /usr/local/bin/stress: exec format error` (20 Dec 2026), so its
+  behaviour here follows the documentation, not a capture.
+- `ghcr.io/colinianking/stress-ng` — the tool's own image, for amd64 and arm64. Its
+  entrypoint is `stress-ng`, so a pod gives only `args`. `--vm 1 --vm-bytes 250M` under a
+  `100Mi` limit: `OOMKilled`, exit code 137, started and finished in the same second, then
+  `CrashLoopBackOff`; under the limit it runs. `--cpu 1` under a CPU limit runs: CPU over
+  its limit is slowed down, never killed. Checked on k3s v1.34.1, 20 Dec 2026.
+- `busybox:1.36` with `command: ["tail", "/dev/zero"]` under a memory limit is the same
+  kill with an empty log.
 
 To add your own image, extend Webernetes's `BaseImage` and pass it in `images`.
 Call `markOOMKilled(ctx)` before returning 137 if your image should look
@@ -209,12 +220,14 @@ OOM-killed.
 - Helm, `kubectl kustomize`, `apply -k`.
 - `-w/--watch` and `logs -f`: there is no stream to follow; they fail with a
   message saying to run the command again.
-- Interactive `exec -it` / `run -it`, `port-forward`, `attach`, `cp`, `top`,
-  `edit`, `patch`, `label`, `annotate`, `set env`, `-o custom-columns`; in
-  `-o jsonpath`, ranges, unions and filters other than `[?(@.field=="value")]`.
-- Resource requests and limits are stored and shown, but the scheduler ignores
-  them and nothing enforces CPU. Memory is enforced only by images that check it
-  (`polinux/stress`).
+- Interactive `exec -it` / `run -it`, `port-forward`, `attach`, `cp`,
+  `edit`, `patch`, `label`, `annotate`, `set env`; in `-o jsonpath`, ranges, unions and
+  filters other than `[?(@.field=="value")]`; in `-o custom-columns`, anything but plain
+  field paths with `[n]`.
+- Requests decide where a pod goes (below); nothing enforces CPU, and memory is enforced
+  only by images that check it (`ghcr.io/colinianking/stress-ng`, `polinux/stress`,
+  busybox's `tail /dev/zero`). `kubectl top` has no figures to show. No LimitRange, no
+  ResourceQuota, no eviction.
 - Volumes: none. `describe pod` prints an empty `Volumes:` section, and a
   ConfigMap or Secret cannot be mounted as files: they reach a container as
   environment variables only.
@@ -430,6 +443,71 @@ know or cannot read, and wget's progress line for an empty answer. What still di
 - A field selector on a field this README does not list is answered `field label not
   supported`, also for the few a real API server knows (`spec.hostNetwork`, `status.podIPs`,
   `status.nominatedNodeName`).
+
+### Requests and limits (0.1.6)
+
+Checked against k3s v1.34.1 on 20 Dec 2026: 146 commands, then 98 more for the answers that
+were still guesses. Before the changes below the simulator printed the same as the real cluster
+on 49 of the 146; after, on 92. The second run: 29 of 98 before, 57 after. Most of what still
+differs is listed above and below (three nodes instead of one, no volumes, no default
+tolerations, how long a rollout's steps take).
+
+- **Every node is the machine the captures were made on**: 2 CPUs, `3987348Ki` of memory, 110
+  pods, in `status.capacity` and `status.allocatable`. There are three of them; the real cluster
+  had one, so the scheduler's sentence reads `0/3 nodes are available: 3 Insufficient memory`
+  where the capture has `0/1 … 1 …`.
+- **The scheduler counts requests.** A pod goes to a node only if the node's allocatable minus
+  the requests of the pods already on it covers the pod's own (a limit without a request counts
+  as the request). Among the nodes with room it takes the one with the fewest pods, as before.
+  Otherwise the pod stays `Pending`, with `PodScheduled False`, reason `Unschedulable`, and one
+  `FailedScheduling` event in the scheduler's words: `Insufficient cpu`, `Insufficient memory`,
+  then `Preemption is not helpful for scheduling` when the request is above what a node has at
+  all, or `No preemption victims found for incoming pod` when only the other pods are in the
+  way. It is looked at again every second, so it starts by itself when room appears (real: 3 s
+  after the pod in its way was deleted). The event is repeated every five minutes; a real
+  scheduler repeats it then and whenever something in the cluster changes.
+- **A pod no node has taken**: `logs` prints nothing and exits 0, `exec` answers `pod NAME does
+  not have a host assigned`, `delete` removes it at once.
+- **Quantities** are stored the way the API server stores them (`0.1` is `100m`, `1000m` is
+  `1`, `0.5Gi` is `512Mi`, `1024Mi` is `1Gi`; `128M` and `1G` stay). A Pod's container with a
+  limit and no request gets the request written in; a Deployment's template does not, only its
+  pods do.
+- **Refusals**, in the API server's words: a request above its limit, a negative quantity, a
+  resource name that is not one (`ram`), a quantity that does not parse (`128MB`, `128 Mi`),
+  `limit:` for `limits:`. `memory: 128m` (thousandths of a byte) is accepted with two warnings,
+  printed before `created`.
+- **`describe node`** with the real layout: Capacity, Allocatable, Non-terminated Pods with each
+  pod's requests and limits as a whole percentage of allocatable, and Allocated resources, summed
+  as kubectl sums them (`1114184Ki` when `Mi` and `M` are mixed, plain bytes when nothing
+  divides). The test feeds it the real node's eight pods and compares with the real table.
+- **`set resources`**, **`top`** (the answer of a cluster without metrics-server) and
+  **`-o custom-columns=`**.
+- A result of `run()` has a non-enumerable `parts`: the pieces of stdout and stderr in the order
+  they were written (`[{ fd: 2, text: "Warning: …" }, { fd: 1, text: "pod/tiny created\n" }]`).
+
+The second capture was needed for more than guesses: `polinux/stress`, the image the first one
+used for the memory kill, does not start on the arm64 machine the captures run on. Of the
+answers checked there, four were wrong and are now the real text or behaviour: `logs` of a
+Pending pod (an error was expected; a real one prints nothing), `exec` into one, a Deployment's
+template after `set resources --limits` (a stale request was kept), and the wording of `set
+resources` on a Pod. What still differs:
+
+- Between two tries of a container that is killed for memory, a real `kubectl get pod` shows
+  `OOMKilled` or `CrashLoopBackOff`, whichever state the kubelet last wrote; here it is
+  `CrashLoopBackOff`. `lastState.terminated.reason` is `OOMKilled` in both.
+- The real stress-ng log has two more lines, written by the worker, with figures of the machine
+  (`vm: using 250MB per stressor instance (total 250MB of 260.07MB available memory)`); only the
+  two lines of process 1 are printed here.
+- `logs --previous` of `tail /dev/zero` printed `unable to retrieve container logs for
+  containerd://…` on the real cluster; here it prints nothing. (An empty log alone does not
+  cause it: a `sleep` killed a minute after it started gave an empty answer on 19 Dec.)
+- A pod with `memory: 128m` never starts on a real node (`ContainerCreating`, `FailedMount …
+  no space left on device`: its volumes get the limit as their size). Here it runs; only the
+  two warnings at `apply` are real.
+- System pods here ask for nothing; on k3s, coredns asks for `100m` and `70Mi`. A simulated
+  node's Labels, System Info and start-up events are empty.
+- Changing requests or limits of a running pod is refused with the real first line; the diff a
+  real kubectl prints after it is not.
 
 ### Compatibility layer
 

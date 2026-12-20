@@ -235,6 +235,19 @@ async function endpointsObjects(c, ns) {
   return out;
 }
 
+// A pod's container with a limit and no request has request = limit: the API server writes it
+// into every Pod, also into the ones a ReplicaSet makes from a template that has only limits.
+// Applied in listItems and readItem below, on the copies kubectl prints from. Not in the type's
+// own list/read: one more async step there changes the order in which the cluster's controllers
+// and kubectl's next call run, and a cascade delete then waits for a clock nobody steps.
+function podRequests(pod) {
+  for (const c of pod?.spec?.containers ?? []) {
+    const lim = c.resources?.limits;
+    if (lim && Object.keys(lim).length) c.resources.requests = { ...lim, ...(c.resources.requests ?? {}) };
+  }
+  return pod;
+}
+
 export const TYPES = [
   {
     resource: "pods",
@@ -246,7 +259,11 @@ export const TYPES = [
     namespaced: true,
     list: (c, ns) => (ns ? core(c).listNamespacedPod({ namespace: ns }) : core(c).listPodForAllNamespaces({})),
     read: (c, ns, name) => core(c).readNamespacedPod({ namespace: ns, name }),
-    del: (c, ns, name) => core(c).deleteNamespacedPod({ namespace: ns, name }),
+    // A pod no node has taken has no kubelet to stop it: the API server removes it at once
+    // (k3s v1.34.1, 20 Dec 2026: a Pending pod is gone the moment it is deleted). The caller
+    // passes the pod it has just read; reading it again here, between two awaits of a cascade,
+    // left the delete waiting for a clock nobody was stepping.
+    del: (c, ns, name, live) => core(c).deleteNamespacedPod({ namespace: ns, name, ...(live && !live.spec?.nodeName ? { gracePeriodSeconds: 0 } : {}) }),
   },
   {
     resource: "services",
@@ -436,6 +453,7 @@ export function qualifiedResource(t) {
 export async function listItems(cluster, t, ns) {
   const list = await t.list(cluster, ns);
   const items = (list.items ?? []).map((o) => ({ ...o, apiVersion: o.apiVersion ?? t.apiVersion, kind: o.kind ?? t.kind }));
+  if (t.kind === "Pod") items.forEach(podRequests);
   items.sort((a, b) => {
     const an = `${a.metadata?.namespace ?? ""}/${a.metadata?.name ?? ""}`;
     const bn = `${b.metadata?.namespace ?? ""}/${b.metadata?.name ?? ""}`;
@@ -446,5 +464,6 @@ export async function listItems(cluster, t, ns) {
 
 export async function readItem(cluster, t, ns, name) {
   const o = await t.read(cluster, ns, name);
+  if (t.kind === "Pod") podRequests(o);
   return { ...o, apiVersion: o.apiVersion ?? t.apiVersion, kind: o.kind ?? t.kind };
 }

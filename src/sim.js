@@ -11,11 +11,14 @@
 // 3. ConfigMaps and Secrets. Not in Webernetes. We store them per cluster
 //    and wrap each kubelet's makeEnvironmentVariables to resolve
 //    configMapKeyRef, secretKeyRef and envFrom.
+// 4. Node capacity and the scheduler (further down): the scheduler image is wrapped where the
+//    cluster's registry makes it, and its bindPod is replaced.
 
 import { Cluster } from "@ngrok/webernetes";
 import { isOOMKilled } from "./oom.js";
 import { courseImages, noteCaller, imageEnv } from "./images.js";
 import { createMemoryFs } from "./vfs.js";
+import { podResources, milliCpu, memoryBytes } from "./quantity.js";
 
 const installed = new WeakSet();
 const stores = new WeakMap();
@@ -77,6 +80,8 @@ export function containerLog(cluster, containerId) {
 export function installCompat(cluster) {
   if (installed.has(cluster)) return;
   installed.add(cluster);
+  installScheduler(cluster);
+  installNodeCapacity(cluster);
   const archive = archiveFor(cluster);
   // The caller's address of every request, for nginx's access log (see images.js).
   const network = cluster.network;
@@ -230,6 +235,166 @@ function resolveConfigEnv(cluster, pod, container, envs) {
   for (const [k, v] of given) if (!declared.has(k) && !out.has(k)) out.set(k, v);
   if (!out.has("HOME")) out.set("HOME", "/root");
   return [[...out].map(([name, value]) => ({ name, value })), undefined];
+}
+
+// 4. Node capacity and a scheduler that reads it. Webernetes gives a node no capacity and binds a
+//    pod to the node with the fewest pods, whatever it asks for. Here every node is the machine
+//    the captures were made on (2 CPUs, 3987348Ki of memory, 110 pods; k3s v1.34.1, 20 Dec 2026),
+//    and a pod is bound only to a node whose allocatable minus the requests already on it covers
+//    the pod's own requests. Otherwise it stays Pending with the scheduler's real sentence.
+export const NODE_CAPACITY = { cpu: "2", "ephemeral-storage": "63911928Ki", "hugepages-1Gi": "0", "hugepages-2Mi": "0", memory: "3987348Ki", pods: "110" };
+export const NODE_ALLOCATABLE = { ...NODE_CAPACITY, "ephemeral-storage": "62173523510" };
+
+export function nodeAllocatable(node) {
+  const a = node?.status?.allocatable ?? NODE_ALLOCATABLE;
+  return { cpu: milliCpu(a.cpu), memory: memoryBytes(a.memory) };
+}
+
+const holdsResources = (pod) => !!pod.spec?.nodeName && pod.status?.phase !== "Succeeded" && pod.status?.phase !== "Failed";
+
+// "0/3 nodes are available: 3 Insufficient memory. no new claims to deallocate, preemption: 0/3
+// nodes are available: 3 Preemption is not helpful for scheduling." A request above what the node
+// has at all cannot be helped by evicting anybody; one that only the other pods stand in the way
+// of finds "No preemption victims", because no pod here has a lower priority.
+export function unschedulableMessage(verdicts) {
+  const total = verdicts.length;
+  const count = (list) => {
+    const m = new Map();
+    for (const r of list) m.set(r, (m.get(r) ?? 0) + 1);
+    return [...m].sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([r, n]) => `${n} ${r}`).join(", ");
+  };
+  const reasons = count(verdicts.flatMap((v) => v.reasons));
+  const preemption = count(verdicts.map((v) => (v.never ? "Preemption is not helpful for scheduling" : "No preemption victims found for incoming pod")));
+  return `0/${total} nodes are available: ${reasons}. no new claims to deallocate, preemption: 0/${total} nodes are available: ${preemption}.`;
+}
+
+function installScheduler(cluster) {
+  const registry = cluster.imageRegistry;
+  const ref = "webernetes/kube-scheduler:1.0";
+  const make = registry?.images?.get?.(ref);
+  if (!make) return;
+  registry.images.set(ref, () => {
+    const s = make();
+    const reserved = new Map(); // node -> { cpu, memory } of bindings on their way
+    const fits = async (ctx, pod) => {
+      const want = podResources(pod);
+      const nodes = (await ctx.api.corev1.listNode()).items;
+      const pods = (await ctx.api.corev1.listPodForAllNamespaces()).items;
+      const verdicts = [];
+      const free = [];
+      for (const node of nodes) {
+        const name = node.metadata?.name;
+        const alloc = nodeAllocatable(node);
+        const used = { cpu: reserved.get(name)?.cpu ?? 0, memory: reserved.get(name)?.memory ?? 0 };
+        let count = 0;
+        for (const p of pods) {
+          if (p.spec?.nodeName !== name || !holdsResources(p)) continue;
+          const r = podResources(p);
+          used.cpu += r.cpuRequest;
+          used.memory += r.memoryRequest;
+          if ((p.metadata?.namespace ?? "default") !== "kube-system" && !p.metadata?.deletionTimestamp) count++;
+        }
+        const reasons = [];
+        if (want.cpuRequest > alloc.cpu - used.cpu) reasons.push("Insufficient cpu");
+        if (want.memoryRequest > alloc.memory - used.memory) reasons.push("Insufficient memory");
+        if (reasons.length) verdicts.push({ reasons, never: want.cpuRequest > alloc.cpu || want.memoryRequest > alloc.memory });
+        else free.push({ name, count: count + (reserved.get(name)?.n ?? 0) });
+      }
+      // among the nodes with room: the one with the fewest pods, as Webernetes does
+      free.sort((a, b) => a.count - b.count);
+      return { node: free[0]?.name, verdicts, want };
+    };
+    s.bindPod = async (ctx, first) => {
+      const name = first.metadata?.name ?? "";
+      const namespace = first.metadata?.namespace ?? "default";
+      let uid = first.metadata?.uid;
+      let told = -Infinity;
+      for (;;) {
+        let pod;
+        try {
+          pod = await ctx.api.corev1.readNamespacedPod({ name, namespace });
+        } catch {
+          return; // deleted while it waited
+        }
+        if (pod.spec?.nodeName) return;
+        if (pod.metadata?.deletionTimestamp) {
+          // deleted before any node took it (a ReplicaSet scaled down, say): nobody else will finish that
+          await ctx.api.corev1.deleteNamespacedPod({ name, namespace, gracePeriodSeconds: 0 }).catch(() => undefined);
+          return;
+        }
+        if (pod.metadata?.uid !== uid) {
+          // deleted and made again under the same name while this loop slept
+          uid = pod.metadata?.uid;
+          told = -Infinity;
+        }
+        const chosen = await s.schedulingLock.withLock(async () => {
+          const r = await fits(ctx, pod);
+          if (r.node) {
+            const cur = reserved.get(r.node) ?? { cpu: 0, memory: 0, n: 0 };
+            reserved.set(r.node, { cpu: cur.cpu + r.want.cpuRequest, memory: cur.memory + r.want.memoryRequest, n: cur.n + 1 });
+          }
+          return r;
+        });
+        if (chosen.node) {
+          let bound;
+          try {
+            await ctx.api.corev1.createNamespacedPodBinding({
+              name,
+              namespace,
+              body: { apiVersion: "v1", kind: "Binding", metadata: { name, namespace }, target: { apiVersion: "v1", kind: "Node", name: chosen.node } },
+            });
+            bound = await ctx.api.corev1.readNamespacedPod({ name, namespace });
+          } catch {
+            // gone, or bound by somebody else: read it again
+          } finally {
+            const cur = reserved.get(chosen.node);
+            if (cur) reserved.set(chosen.node, { cpu: cur.cpu - chosen.want.cpuRequest, memory: cur.memory - chosen.want.memoryRequest, n: cur.n - 1 });
+          }
+          if (bound?.spec?.nodeName) {
+            await s.events?.event(bound, "Normal", "Scheduled", `Successfully assigned ${namespace}/${name} to ${chosen.node}`);
+            return;
+          }
+          continue;
+        }
+        // No node has room. Say so once, and again every five minutes (the scheduler's own flush
+        // of its unschedulable queue); look again every second, so the pod starts when room appears.
+        const nowMs = cluster.clock.nowMs();
+        if (nowMs - told >= 300_000) {
+          told = nowMs;
+          const message = unschedulableMessage(chosen.verdicts);
+          try {
+            const status = { ...(pod.status ?? {}), phase: "Pending", conditions: [{ type: "PodScheduled", status: "False", reason: "Unschedulable", message, lastProbeTime: null, lastTransitionTime: new Date(nowMs).toISOString().replace(/\.\d+Z$/, "Z") }] };
+            await ctx.api.corev1.replaceNamespacedPodStatus({ name, namespace, body: { ...pod, status } });
+          } catch {
+            // the status is for show; the event below says the same
+          }
+          await s.events?.event(pod, "Warning", "FailedScheduling", message);
+        }
+        await ctx.sleep(1000);
+      }
+    };
+    return s;
+  });
+}
+
+function installNodeCapacity(cluster) {
+  const set = (node) => {
+    if (!node) return;
+    node.status ??= {};
+    node.status.capacity = { ...NODE_CAPACITY };
+    node.status.allocatable = { ...NODE_ALLOCATABLE };
+  };
+  for (const server of cluster.servers) {
+    // the Node object the cluster registers at boot, and every later status update by the kubelet
+    set(server.node);
+    const funcs = server.kubelet?.setNodeStatusFuncs;
+    if (Array.isArray(funcs)) {
+      funcs.push(async (_ctx, node) => {
+        set(node);
+        return undefined;
+      });
+    }
+  }
 }
 
 // Every cluster has a Service named kubernetes in default: the API server, the first address of
