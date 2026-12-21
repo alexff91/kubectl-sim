@@ -271,7 +271,15 @@ export function base64ErrorAt(text) {
 export function unknownFields(obj) {
   const out = [];
   if (obj?.kind === "Pod") return unknownEnvFields(obj.spec, "spec");
-  if (obj?.kind === "Deployment" || obj?.kind === "ReplicaSet") return unknownEnvFields(obj.spec?.template?.spec, "spec.template.spec");
+  if (obj?.kind === "Deployment" || obj?.kind === "ReplicaSet") {
+    // a figure written one level too high (strategy.maxSurge) is an unknown field, not a setting
+    const st = obj.kind === "Deployment" && obj.spec?.strategy && typeof obj.spec.strategy === "object" ? obj.spec.strategy : null;
+    if (st) {
+      for (const k of Object.keys(st)) if (!["type", "rollingUpdate"].includes(k)) out.push(`spec.strategy.${k}`);
+      if (st.rollingUpdate && typeof st.rollingUpdate === "object") for (const k of Object.keys(st.rollingUpdate)) if (!["maxSurge", "maxUnavailable"].includes(k)) out.push(`spec.strategy.rollingUpdate.${k}`);
+    }
+    return [...out, ...unknownEnvFields(obj.spec?.template?.spec, "spec.template.spec")];
+  }
   if (obj?.kind !== "Service" || !obj.spec || typeof obj.spec !== "object") return out;
   for (const k of Object.keys(obj.spec)) if (!SERVICE_SPEC_FIELDS.includes(k)) out.push(`spec.${k}`);
   (Array.isArray(obj.spec.ports) ? obj.spec.ports : []).forEach((p, i) => {
@@ -304,6 +312,36 @@ function serviceErrors(obj) {
   return errs;
 }
 
+// ValidateDeploymentStrategy and ValidateRollingUpdateDeployment (pkg/apis/apps/validation). Every
+// message here was captured on k3s v1.34.1, 21 Dec 2026: both figures 0, a word for a figure,
+// 150%, -1, a type that does not exist, and rollingUpdate beside `type: Recreate`.
+function strategyErrors(strategy) {
+  if (!strategy || typeof strategy !== "object") return [];
+  const at = "spec.strategy";
+  const type = strategy.type ?? "RollingUpdate";
+  const ru = strategy.rollingUpdate;
+  if (type === "Recreate") return ru !== undefined && ru !== null ? [`${at}.rollingUpdate: Forbidden: may not be specified when strategy \`type\` is 'Recreate'`] : [];
+  if (type !== "RollingUpdate") {
+    const shown = ru === undefined || ru === null ? "null" : JSON.stringify({ MaxUnavailable: ru.maxUnavailable ?? null, MaxSurge: ru.maxSurge ?? null });
+    return [`${at}: Unsupported value: {"Type":${JSON.stringify(type)},"RollingUpdate":${shown}}: supported values: "Recreate", "RollingUpdate"`];
+  }
+  const errs = [];
+  const show = (v) => (typeof v === "string" ? `"${v}"` : String(v));
+  const amount = (v) => (typeof v === "string" ? (/^[0-9]+%$/.test(v) ? Number(v.slice(0, -1)) : NaN) : Number(v));
+  const one = (v, path) => {
+    if (typeof v === "string") {
+      if (!/^[0-9]+%$/.test(v)) errs.push(`${path}: Invalid value: "${v}": a valid percent string must be a numeric string followed by an ending '%' (e.g. '1%',  or '93%', regex used for validation is '[0-9]+%')`);
+    } else if (typeof v === "number" && v < 0) errs.push(`${path}: Invalid value: ${v}: must be greater than or equal to 0`);
+  };
+  const unavailable = ru?.maxUnavailable ?? "25%";
+  const surge = ru?.maxSurge ?? "25%";
+  one(unavailable, `${at}.rollingUpdate.maxUnavailable`);
+  one(surge, `${at}.rollingUpdate.maxSurge`);
+  if (amount(unavailable) === 0 && amount(surge) === 0) errs.push(`${at}.rollingUpdate.maxUnavailable: Invalid value: ${show(unavailable)}: may not be 0 when \`maxSurge\` is 0`);
+  if (typeof unavailable === "string" && amount(unavailable) > 100) errs.push(`${at}.rollingUpdate.maxUnavailable: Invalid value: "${unavailable}": must not be greater than 100%`);
+  return errs;
+}
+
 // Returns the text after `The <Kind> "<name>" is invalid: `, or undefined. One cause is printed
 // on the same line, several as a list of "* cause" lines (kubectl v1.34, k3s 17 Dec 2026).
 export function validate(obj) {
@@ -328,6 +366,7 @@ export function validate(obj) {
     if (spec.replicas !== undefined && spec.replicas < 0) {
       errs.push(`spec.replicas: Invalid value: ${spec.replicas}: must be greater than or equal to 0`);
     }
+    if (obj.kind === "Deployment") errs.push(...strategyErrors(spec.strategy));
     errs.push(...podSpecErrors(spec.template?.spec, "spec.template.spec"));
   }
   if (obj.kind === "Pod") errs.push(...podSpecErrors(obj.spec, "spec"));

@@ -255,11 +255,42 @@ export function rowFor(obj, wide, now) {
 // first/last timestamps; we do the same before printing.
 const sec = (t) => Math.floor(ts(t) / 1000);
 
+// client-go's EventAggregator: events of one object with the same type, reason and source but
+// different messages. Nine different messages are kept as they are; from the tenth on they are
+// written as ONE event, "(combined from similar events): <the newest message>", counted like a
+// repeated one. A Deployment gets there on its second rollout of three pods (one "Scaled up/down
+// replica set … from N to M" per step). k3s v1.34.1, 21 Dec 2026: nine lines, then
+//   Normal  ScalingReplicaSet  2s (x7 over 17s)  deployment-controller  (combined from similar events): Scaled down replica set shop-5566f54fd9 from 1 to 0
+// The record is forgotten after ten quiet minutes. (The real one drops a random message from its
+// list of nine when it is full; here the first nine stay, so an old message is never combined.)
+const COMBINED = Symbol("combined");
+function combineSimilar(events) {
+  const at = (e) => ts(e.firstTimestamp ?? e.eventTime);
+  const seen = new Map();
+  return [...events]
+    .sort((a, b) => at(a) - at(b) || rv(a) - rv(b))
+    .map((e) => {
+      const io = e.involvedObject ?? {};
+      const key = [io.kind, io.namespace, io.name, io.uid, e.type, e.reason, e.source?.component, e.source?.host].join("\u0000");
+      let rec = seen.get(key);
+      if (!rec || at(e) - rec.last > 600_000) seen.set(key, (rec = { messages: new Set(), last: 0 }));
+      rec.last = at(e);
+      if (rec.messages.has(e.message)) return e;
+      if (rec.messages.size < 9) {
+        rec.messages.add(e.message);
+        return e;
+      }
+      const combined = { ...e, message: `(combined from similar events): ${e.message}` };
+      Object.defineProperty(combined, COMBINED, { value: key, enumerable: false });
+      return combined;
+    });
+}
+
 export function aggregateEvents(events) {
   const groups = new Map();
-  for (const e of events) {
+  for (const e of combineSimilar(events)) {
     const io = e.involvedObject ?? {};
-    const key = [io.kind, io.namespace, io.name, io.uid, io.fieldPath, e.type, e.reason, e.message, e.source?.component, e.source?.host].join("\u0000");
+    const key = e[COMBINED] ? `${e[COMBINED]}\u0000combined` : [io.kind, io.namespace, io.name, io.uid, io.fieldPath, e.type, e.reason, e.message, e.source?.component, e.source?.host].join("\u0000");
     const first = ts(e.firstTimestamp ?? e.eventTime);
     const last = ts(e.lastTimestamp ?? e.firstTimestamp ?? e.eventTime);
     const g = groups.get(key);
@@ -267,6 +298,7 @@ export function aggregateEvents(events) {
       groups.set(key, { ...e, count: e.count || 1, _first: first, _last: last, _rv: rv(e) });
       continue;
     }
+    if (e[COMBINED]) g.message = e.message; // the newest message is the one shown
     g.count += e.count || 1;
     if (rv(e) < g._rv) g._rv = rv(e);
     if (first < g._first) g._first = first;

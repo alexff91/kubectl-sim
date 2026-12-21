@@ -388,7 +388,12 @@ test("over its memory limit a container is OOMKilled, exit code 137, and restart
   const d = await out("kubectl describe pod hog");
   assert.ok(d.includes(`    Image:          ${NG}\n`) || d.includes(`    Image:         ${NG}\n`), d);
   assert.match(d, /\n {4}Args:\n {6}--vm\n {6}1\n {6}--vm-bytes\n {6}250M\n/);
-  assert.match(d, /\n {4}Last State: {5}Terminated\n {6}Reason: {7}OOMKilled\n {6}Exit Code: {4}137\n {6}Started: {6}(.*)\n {6}Finished: {5}\1\n/);
+  // The kill comes a moment after the start: the same second in the four real samples. Here it
+  // is the same second or the next, depending on where in a second the simulated clock began
+  // (this line asked for the same second and failed on 21 Dec 2026 with 03:36:08 and 03:36:09).
+  const last = /\n {4}Last State: {5}Terminated\n {6}Reason: {7}OOMKilled\n {6}Exit Code: {4}137\n {6}Started: {6}(.*)\n {6}Finished: {5}(.*)\n/.exec(d);
+  assert.ok(last, d);
+  assert.ok([0, 1000].includes(Date.parse(last[2]) - Date.parse(last[1])), `${last[1]} -> ${last[2]}`);
   assert.match(d, /\n {4}Limits:\n {6}memory: {2}100Mi\n {4}Requests:\n {6}memory: {5}100Mi\n/);
   const state = (name, field) => out(`kubectl get pod ${name} -o jsonpath='{.status.containerStatuses[0].lastState.terminated.${field}}'`);
   assert.equal(await state("hog", "reason"), "OOMKilled");

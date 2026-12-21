@@ -1,6 +1,6 @@
 {
   "name": "kubectl-sim",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "kubectl for in-browser Kubernetes clusters: a command-line front end on top of Webernetes",
   "type": "module",
   "license": "MIT",

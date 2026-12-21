@@ -150,7 +150,8 @@ Prefix `kubectl` or `k` is optional. Every command takes `-n/--namespace`.
 | `top` | answers `error: Metrics API not available`, as a cluster without metrics-server does |
 | `expose` | `deployment NAME` or `pod NAME`, `--port`, `--target-port`, `--type ClusterIP\|NodePort`, `--name`, `--selector`, `--dry-run=client -o yaml` |
 | `delete` | `TYPE NAME...`, `TYPE/NAME`, `-f`, `-l`, `--all`, `-A`, `--force --grace-period=0`, `--wait=false`, `--ignore-not-found` |
-| `rollout` | `status` (`--timeout`, `--watch=false`), `history` (`--revision`), `undo` (`--to-revision`), `restart` |
+| `rollout` | `status` (`--timeout`, `--watch=false`, `--revision`), `history` (`--revision`; a kind without a name lists every deployment), `undo` (`--to-revision`), `restart`, `pause`, `resume` |
+| `annotate` | `TYPE NAME key=value … key-`, `TYPE/NAME`, `--overwrite`; pods, deployments, replicasets and services |
 | `exec` | `POD -- COMMAND ...`, `deploy/NAME -- COMMAND ...`, `-c`; non-interactive only |
 | `api-resources`, `version`, `help` | |
 
@@ -221,9 +222,9 @@ OOM-killed.
 - `-w/--watch` and `logs -f`: there is no stream to follow; they fail with a
   message saying to run the command again.
 - Interactive `exec -it` / `run -it`, `port-forward`, `attach`, `cp`,
-  `edit`, `patch`, `label`, `annotate`, `set env`; in `-o jsonpath`, ranges, unions and
+  `edit`, `patch`, `label`, `set env`; in `-o jsonpath`, ranges, unions and
   filters other than `[?(@.field=="value")]`; in `-o custom-columns`, anything but plain
-  field paths with `[n]`.
+  field paths with `[n]` (a dot inside a key is written `\.`, in both).
 - Requests decide where a pod goes (below); nothing enforces CPU, and memory is enforced
   only by images that check it (`ghcr.io/colinianking/stress-ng`, `polinux/stress`,
   busybox's `tail /dev/zero`). `kubectl top` has no figures to show. No LimitRange, no
@@ -513,6 +514,78 @@ resources` on a Pod. What still differs:
   node's Labels, System Info and start-up events are empty.
 - Changing requests or limits of a running pod is refused with the real first line; the diff a
   real kubectl prints after it is not.
+
+### Rollout and rollback (0.1.7)
+
+Checked against k3s v1.34.1 on 21 Dec 2026: 239 commands, then 126 more for the lessons as they
+are taught and for the answers that were still guesses. Before the changes below the simulator
+printed the same as the real cluster on 123 of the 239; after, on 200. The second run: 98 of 126
+before, 107 after; eight of the 32 guesses in it were wrong. What still differs is nearly all
+`rollout status` (below) and the order of ReplicaSets in a list.
+
+- **`kubectl annotate`**, with the real answers: an annotation that is there with another value
+  is refused without `--overwrite` (several are named in the order of their keys), the same
+  value again is accepted, `key-` says `annotated` whether or not the key was there, and
+  `kubernetes.io/change-cause` is replaced without `--overwrite`, as kubectl allows for that one.
+- **CHANGE-CAUSE in `rollout history`.** A Deployment's annotations are copied onto the
+  ReplicaSet of its current template, so a note written after a rollout shows on that revision,
+  and a new revision carries the note as it stood, right or wrong. Removing the note from the
+  Deployment does not remove it from the ReplicaSet. `--revision=N` prints it under
+  `Annotations:`, as it prints `kubectl.kubernetes.io/restartedAt` after a restart.
+- **The revision is on the Deployment too** (`deployment.kubernetes.io/revision`) in
+  `-o yaml|json|jsonpath|custom-columns` and in `describe`. Webernetes writes it onto the
+  ReplicaSets only.
+- **`rollout pause` and `rollout resume`**: the template of a paused Deployment can change and
+  no ReplicaSet is made for it (`UP-TO-DATE 0`, `Progressing Unknown DeploymentPaused`,
+  `NewReplicaSet: <none>`); `rollout status` waits with `0 out of N new replicas have been
+  updated...`; scaling still works; `undo` and `restart` are refused with the real words; after
+  `resume` everything changed meanwhile is one revision.
+- **Each `rollout` subcommand has its own flags.** `rollout undo --revision=2` was accepted
+  and rolled back; a real kubectl says `unknown flag: --revision`. `rollout status --revision=N`
+  for another revision than the running one is the real error. `--to-revision=-1` is looked up
+  and not found (it used to mean "the previous one"). `kubectl rollout` alone prints its help.
+- **A strategy the API server refuses**: both figures 0, a word for a figure, more than 100%, a
+  negative figure, a `type` that does not exist, `rollingUpdate` beside `type: Recreate`, and a
+  figure one level too high (`strategy.maxSurge`, an unknown field). All were accepted before.
+  After `type: Recreate` the stored strategy is `{"type":"Recreate"}`, without the figures the
+  API server had filled in.
+- **A progress deadline that is over is forgotten by an undo.** `rollout status` right after the
+  undo of a timed-out rollout said `exceeded its progress deadline`; a real one says
+  `successfully rolled out`, because the verdict was about the other ReplicaSet.
+- **`rollout history` right after `rollout undo` or `rollout resume`** has the new numbers. The
+  controller needs turns of the event loop for that, not time; with nothing between the two
+  commands the list was the old one.
+- **Events of one kind are combined after the ninth**, as client-go does: a Deployment's tenth
+  different `ScalingReplicaSet` message and all later ones are one line, `(combined from similar
+  events): <the newest>`, with a count. That is the second rollout of three pods. (The real
+  aggregator drops a random message from its list of nine when it is full; here the first nine
+  stay, so a repeated old message is never combined.)
+- **`kubectl delete deployment` could wait for ever** when the deployment was deleted in the
+  second its pods were made: the garbage collector and kubectl delete the same pod, one of them
+  waits on a lock, and that wait runs on the cluster's clock, which nothing moved. A call that
+  has not answered after sixty turns of the event loop now gets the clock nudged, 50 ms at a time.
+
+Still different:
+
+- `rollout status` prints each line once. A real kubectl prints a line again whenever the
+  Deployment's status is written, so the same "2 out of 4 new replicas have been updated..."
+  appears three to seven times in a capture. After `set image` it can start with `Waiting for
+  deployment spec update to be observed...`, which the captures never show.
+- `apply` of a strategy with an unknown field over a deployment that exists: a real kubectl
+  prints `The request is invalid: patch: Invalid value: "map[…]"` with the whole object in it;
+  here it is the message of a create (`strict decoding error: unknown field
+  "spec.strategy.maxSurge"`), which is what a new deployment gets on the real cluster too.
+- A `type` that does not exist together with `rollingUpdate` figures: the real message shows the
+  figures merged with the live object's (`"MaxUnavailable":"25%"`), here only those of the file.
+- `rollout status pod/x` and `rollout undo pod/x` name the kind in lower case; only the history
+  viewer's capital (`"Pod"`) was captured.
+- During a Recreate rollout, a `get pods` in the first second shows the old pods `Terminating`
+  or `Completed`; the real cluster already showed the four new ones `ContainerCreating`.
+- The `last-applied-configuration` annotation holds the object with the API server's defaults
+  filled in; a real kubectl stores the file as it was given, with an empty `annotations` map.
+- A paused deployment whose image is set back to one that an old ReplicaSet runs was not
+  captured; here that ReplicaSet takes the next revision number at once, as the controller's
+  code does.
 
 ### Compatibility layer
 

@@ -63,7 +63,7 @@ export function parseFlags(args, spec, commandPath) {
       else throw new UsageError(`invalid argument "${value}" for "${raw}" flag: strconv.ParseBool: parsing "${value}": invalid syntax`);
     } else if (def.type === "int") {
       if (!/^-?\d+$/.test(value)) {
-        throw new UsageError(`invalid argument "${value}" for "${raw}" flag: strconv.ParseInt: parsing "${value}": invalid syntax`);
+        throw new UsageError(`invalid argument "${value}" for "${raw}" flag: strconv.ParseInt: parsing "${value}": invalid syntax\nSee '${commandPath} --help' for usage.`);
       }
       flags[name] = Number(value);
     } else if (def.type === "array") {

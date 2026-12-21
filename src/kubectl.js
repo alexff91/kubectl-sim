@@ -30,7 +30,7 @@ import { validate, unknownFields, decodeError, resourceWarnings } from "./valida
 import { quantityError } from "./quantity.js";
 import { applyDefaults } from "./defaults.js";
 
-export const VERSION = "0.1.6";
+export const VERSION = "0.1.7";
 const LAST_APPLIED = "kubectl.kubernetes.io/last-applied-configuration";
 const REVISION = "deployment.kubernetes.io/revision";
 const CHANGE_CAUSE = "kubernetes.io/change-cause";
@@ -267,7 +267,7 @@ function jsonpathCheck(template) {
   for (const m of template.matchAll(/\{([^}]*)\}/g)) {
     const expr = m[1].trim();
     if (/^"(?:[^"\\]|\\.)*"$/.test(expr) || /^'(?:[^'\\]|\\.)*'$/.test(expr)) continue;
-    if (!/^\$?(\.[A-Za-z0-9_\-/]+|\.?\[(\d+|\*)\]|\.?\[\?\(@\.[A-Za-z0-9_.\-/]+\s*==\s*(?:"[^"]*"|'[^']*'|[A-Za-z0-9_.\-]+)\)\]|\.\*|\.)*$/.test(expr)) throw new CmdError(`kubectl-sim's jsonpath reads fields, [N], [*] and [?(@.field=="value")] only: {${expr}}`);
+    if (!/^\$?(\.(?:[A-Za-z0-9_\-/]|\\\.)+|\.?\[(\d+|\*)\]|\.?\[\?\(@\.[A-Za-z0-9_.\-/]+\s*==\s*(?:"[^"]*"|'[^']*'|[A-Za-z0-9_.\-]+)\)\]|\.\*|\.)*$/.test(expr)) throw new CmdError(`kubectl-sim's jsonpath reads fields, [N], [*] and [?(@.field=="value")] only: {${expr}}`);
   }
 }
 
@@ -280,7 +280,7 @@ function jsonpathRender(template, root) {
     const expr = raw.trim();
     if (/^["']/.test(expr)) return expr.slice(1, -1).replace(/\\n/g, "\n").replace(/\\t/g, "\t");
     let values = [root];
-    for (const step of expr.replace(/^\$/, "").match(/\.?\[\?\([^)]*\)\]|\.[A-Za-z0-9_\-/]+|\[(?:\d+|\*)\]|\.\*/g) ?? []) {
+    for (const step of expr.replace(/^\$/, "").match(/\.?\[\?\([^)]*\)\]|\.(?:[A-Za-z0-9_\-/]|\\\.)+|\[(?:\d+|\*)\]|\.\*/g) ?? []) {
       const next = [];
       const f = FILTER.exec(step);
       for (const v of values) {
@@ -297,7 +297,7 @@ function jsonpathRender(template, root) {
         }
         if (step === "[*]" || step === ".*") next.push(...(Array.isArray(v) ? v : typeof v === "object" ? Object.values(v) : []));
         else if (step.startsWith("[")) next.push(Array.isArray(v) ? v[Number(step.slice(1, -1))] : undefined);
-        else next.push(typeof v === "object" ? v[step.slice(1)] : undefined);
+        else next.push(typeof v === "object" ? v[step.slice(1).replace(/\\\./g, ".")] : undefined);
       }
       values = next;
     }
@@ -355,10 +355,11 @@ function customColumns(spec) {
 function columnValue(obj, path) {
   let cur = obj;
   const expr = path.replace(/^\{|\}$/g, "").replace(/^\./, "");
-  for (const step of expr.split(".").filter(Boolean)) {
+  // a dot that belongs to a key is written \. (…annotations.deployment\.kubernetes\.io/revision)
+  for (const step of expr.split(/(?<!\\)\./).filter(Boolean)) {
     const m = /^([^[\]]*)((?:\[\d+\])*)$/.exec(step);
     if (!m) return "<none>";
-    if (m[1]) cur = cur?.[m[1]];
+    if (m[1]) cur = cur?.[m[1].replace(/\\\./g, ".")];
     for (const idx of m[2].matchAll(/\[(\d+)\]/g)) cur = cur?.[Number(idx[1])];
     if (cur === undefined || cur === null) return "<none>";
   }
@@ -426,6 +427,13 @@ async function cmdGet(state, args, io) {
       items.push(...list);
     }
     if (items.length) groups.push({ type: r.type, items });
+  }
+  // a Deployment read as an object (-o yaml, json, jsonpath, custom-columns) carries its revision
+  if (format !== "" && format !== "wide" && format !== "name") {
+    for (const g of groups) {
+      if (g.type.kind !== "Deployment") continue;
+      g.items = await Promise.all(g.items.map(async (d) => revisionShown(d, await deploymentReplicaSets(state, d))));
+    }
   }
   const all = groups.flatMap((g) => g.items);
   if (template !== null) {
@@ -531,16 +539,26 @@ function newAndOld(state, d, sets) {
   return { newRS, old };
 }
 
+// The deployment controller writes the revision of the current ReplicaSet onto the Deployment
+// too (deployment.kubernetes.io/revision); Webernetes writes it onto the ReplicaSets only. So
+// what kubectl shows of a Deployment takes it from them: the ReplicaSet of the current template,
+// or, while a paused deployment has none for its changed template, the newest there is
+// (k3s v1.34.1, 21 Dec 2026: revision 1 on a paused deployment whose image had been changed).
+function revisionShown(d, sets) {
+  const rev = (rs) => Number(rs?.metadata?.annotations?.[REVISION] ?? 0);
+  const { newRS } = newAndOld(null, d, sets);
+  const n = newRS ? rev(newRS) : Math.max(0, ...sets.map(rev));
+  if (!n) return d;
+  return { ...d, metadata: { ...d.metadata, annotations: { ...d.metadata.annotations, [REVISION]: String(n) } } };
+}
+
 async function describeOne(state, t, obj) {
   const events = await eventsFor(state, obj);
   if (t.kind === "Pod") return describePod(obj, events, now(state));
   if (t.kind === "Deployment") {
     const sets = await deploymentReplicaSets(state, obj);
     const { newRS, old } = newAndOld(state, obj, sets);
-    // The deployment controller writes the revision onto the Deployment too; Webernetes only onto
-    // its ReplicaSets, so describe takes it from the newest one.
-    const rev = newRS?.metadata?.annotations?.[REVISION];
-    const shown = rev && !obj.metadata.annotations?.[REVISION] ? { ...obj, metadata: { ...obj.metadata, annotations: { ...obj.metadata.annotations, [REVISION]: rev } } } : obj;
+    const shown = revisionShown(obj, sets);
     // every old ReplicaSet, the empty ones too, oldest first:
     // "shop-5c78bd55d (2/2 replicas created), shop-84cb699497 (0/0 replicas created)" (k3s v1.34.1, 19 Dec 2026)
     const created = (rs) => Date.parse(rs.metadata?.creationTimestamp ?? 0) || 0;
@@ -911,6 +929,15 @@ async function applyObject(state, t, namespace, desired) {
     return;
   }
   await state.cluster.apply([desired]);
+  // `type: Recreate` over a deployment that had rollingUpdate figures (written, or filled in by
+  // the API server): kubectl's patch drops them, and the stored strategy is {"type":"Recreate"}
+  // (k3s v1.34.1, 21 Dec 2026). Webernetes's merge keeps what the file does not name.
+  if (t.kind === "Deployment" && desired.spec?.strategy?.type === "Recreate") {
+    await updateWithRetry(state, t, namespace, desired.metadata.name, (obj) => {
+      if (!obj.spec?.strategy?.rollingUpdate) return false;
+      delete obj.spec.strategy.rollingUpdate;
+    });
+  }
 }
 
 async function cmdApply(state, args, io) {
@@ -1042,6 +1069,38 @@ async function nodePortTaken(state, desired) {
 // create, so the next command already sees the pod Pending/ContainerCreating
 // on a node. Let the simulator's pending promise chains run, without moving
 // the clock.
+// An API call can wait on one of the cluster's own locks: a pod's address is being released
+// while the garbage collector deletes the same pod, say. Those waits run on the cluster's clock,
+// and with the clock stepped by hand nothing moves it — `kubectl delete deployment` then never
+// came back (seen 21 Dec 2026, a deployment deleted in the second its pods were made). So a call
+// that has not answered after sixty turns of the event loop gets the clock nudged, 50 ms at a
+// time, as it would have moved on a real cluster.
+async function unstuck(state, promise) {
+  let done = false;
+  const quiet = promise.then(
+    () => {
+      done = true;
+    },
+    () => {
+      done = true;
+    },
+  );
+  // Each wait ends the moment the call answers, so a call that answers by itself (nearly all of
+  // them) goes on exactly when it did before this guard existed.
+  for (let i = 0; i < 60 && !done; i++) await Promise.race([quiet, settle()]);
+  for (let i = 0; i < 200 && !done; i++) await Promise.race([quiet, state.tick(50)]);
+  return promise;
+}
+
+// Turns of the event loop for the controllers, until `done()` — the clock does not move.
+async function untilControllers(done, turns = 60) {
+  for (let i = 0; i < turns; i++) {
+    if (await done()) return true;
+    await settle();
+  }
+  return false;
+}
+
 async function letControllersReact() {
   for (let i = 0; i < 4; i++) await settle();
 }
@@ -1474,6 +1533,62 @@ async function cmdSetResources(state, rest, io) {
   return 0;
 }
 
+// kubectl annotate TYPE NAME key=value … key- [--overwrite]
+// Every line it prints was captured on k3s v1.34.1, 21 Dec 2026. An annotation that is already
+// there with another value is refused without --overwrite; kubernetes.io/change-cause is the one
+// exception kubectl makes ("can always be overwritten"). `key-` removes, and says "annotated"
+// whether or not the key was there.
+async function cmdAnnotate(state, args, io) {
+  const { flags, positional } = parseFlags(args, { ...NS_FLAGS, overwrite: { type: "bool" } }, "kubectl annotate");
+  const isPair = (a) => (a.includes("=") && !a.startsWith("=")) || a.endsWith("-");
+  const resources = positional.filter((a) => !isPair(a));
+  const pairs = positional.filter(isPair);
+  if (resources.length < 1) throw new CmdError("one or more resources must be specified as <resource> <name> or <resource>/<name>");
+  if (pairs.length < 1) throw new CmdError("at least one annotation update is required");
+  const set = {};
+  const remove = [];
+  for (const p of pairs) {
+    const eq = p.indexOf("=");
+    if (eq > 0) set[p.slice(0, eq)] = p.slice(eq + 1);
+    else remove.push(p.slice(0, -1));
+  }
+  const namespace = ns(state, flags);
+  for (const r of resourceArgs(resources)) {
+    if (!r.names) throw new CmdError("resource(s) were provided, but no name was specified");
+    for (const name of r.names) {
+      const live = await readOrNotFound(state, r.type, r.type.namespaced ? namespace : undefined, name);
+      const have = live.metadata?.annotations ?? {};
+      if (!flags.overwrite) {
+        // several at once are named in the order of their keys
+        const clash = Object.entries(set).filter(([k, v]) => k !== CHANGE_CAUSE && have[k] !== undefined && have[k] !== v).sort(([a], [b]) => (a < b ? -1 : 1));
+        if (clash.length) throw new CmdError(`--overwrite is false but found the following declared annotation(s): ${clash.map(([k]) => `'${k}' already has a value (${have[k]})`).join("; ")}`);
+      }
+      await updateWithRetry(state, r.type, r.type.namespaced ? namespace : undefined, name, (obj) => {
+        const ann = { ...(obj.metadata.annotations ?? {}), ...set };
+        for (const k of remove) delete ann[k];
+        obj.metadata.annotations = ann;
+      });
+      // The deployment controller copies a Deployment's annotations onto the ReplicaSet of its
+      // current template within milliseconds (that is why `rollout history` shows a change-cause
+      // written after the rollout). Webernetes's controller does the same, but only when the
+      // cluster's clock moves; a second annotate in the same instant was not copied. Done here.
+      if (r.type.kind === "Deployment" && Object.keys(set).length) {
+        const d = await readOrNotFound(state, r.type, namespace, name);
+        const { newRS } = newAndOld(state, d, await deploymentReplicaSets(state, d));
+        const copy = Object.entries(set).filter(([k]) => ![LAST_APPLIED, REVISION, "deployment.kubernetes.io/revision-history", "deployment.kubernetes.io/desired-replicas", "deployment.kubernetes.io/max-replicas"].includes(k));
+        if (newRS && copy.length) {
+          await updateWithRetry(state, findType("replicasets"), namespace, newRS.metadata.name, (rs) => {
+            rs.metadata.annotations = { ...(rs.metadata.annotations ?? {}), ...Object.fromEntries(copy) };
+          });
+        }
+      }
+      io.out(`${kindString(r.type)}/${name} annotated\n`);
+    }
+  }
+  await letControllersReact();
+  return 0;
+}
+
 // `kubectl top` reads the Metrics API, which is metrics-server, an add-on. A cluster without it
 // (k3s started with --disable metrics-server, 20 Dec 2026) answers this; so does the simulator.
 async function cmdTop() {
@@ -1637,7 +1752,7 @@ async function cmdDelete(state, args, io) {
     try {
       const live = await t.read(state.cluster, n, name).catch(() => null);
       const uid = live?.metadata?.uid;
-      await t.del(state.cluster, n, name, live);
+      await unstuck(state, t.del(state.cluster, n, name, live));
       if (uid && (t.kind === "Deployment" || t.kind === "ReplicaSet")) await cascade(state, n, uid);
       deleted.push({ t, name, namespace: n, uid });
       const op = flags.force && force ? "force deleted" : "deleted";
@@ -1669,9 +1784,12 @@ async function cascade(state, namespace, uid) {
     for (const o of items) {
       if (!(o.metadata?.ownerReferences ?? []).some((ref) => ref.uid === uid)) continue;
       const childUid = o.metadata.uid;
-      await t.del(state.cluster, namespace, o.metadata.name, o).catch((e) => {
-        if (!isNotFound(e)) throw e;
-      });
+      await unstuck(
+        state,
+        t.del(state.cluster, namespace, o.metadata.name, o).catch((e) => {
+          if (!isNotFound(e)) throw e;
+        }),
+      );
       if (r === "replicasets") await cascade(state, namespace, childUid);
     }
   }
@@ -1696,7 +1814,14 @@ function rolloutStatus(d, sets) {
   };
   if (newRS) {
     const progressing = (st.conditions ?? []).find((c) => c.type === "Progressing");
-    if (progressing?.reason === "ProgressDeadlineExceeded") {
+    // kubectl reads this condition only once the controller has observed the current spec
+    // (generation), which Webernetes does not count. The condition names the ReplicaSet that
+    // timed out; if that is not the ReplicaSet of the current template (a `rollout undo` a
+    // moment ago), the verdict is about the previous spec and is not read (k3s v1.34.1, 21 Dec
+    // 2026: `rollout status` right after the undo of a timed-out rollout said "successfully
+    // rolled out").
+    const stale = progressing?.message && newRS.metadata?.name && !progressing.message.includes(`"${newRS.metadata.name}"`);
+    if (progressing?.reason === "ProgressDeadlineExceeded" && !stale) {
       return { error: `deployment "${d.metadata.name}" exceeded its progress deadline` };
     }
     const replicas = d.spec?.replicas ?? 1;
@@ -1706,6 +1831,9 @@ function rolloutStatus(d, sets) {
     if ((st.availableReplicas ?? 0) < updated) return { msg: `Waiting for deployment "${d.metadata.name}" rollout to finish: ${st.availableReplicas ?? 0} of ${updated} updated replicas are available...\n` };
     return { msg: `deployment "${d.metadata.name}" successfully rolled out\n`, done: true };
   }
+  // A paused deployment makes no ReplicaSet for a changed template. A real one has observed the
+  // change all the same, so kubectl counts: none of the pods is of the new kind (k3s, 21 Dec 2026).
+  if (d.spec?.paused) return { msg: `Waiting for deployment "${d.metadata.name}" rollout to finish: 0 out of ${d.spec?.replicas ?? 1} new replicas have been updated...\n` };
   return { msg: "Waiting for deployment spec update to be observed...\n" };
 }
 
@@ -1734,31 +1862,80 @@ function printTemplate(template) {
   return d.slice(start, end);
 }
 
+// `kubectl rollout` with nothing after it: this text, and exit code 1 (k3s v1.34.1, 21 Dec 2026)
+const ROLLOUT_HELP = "Manage the rollout of one or many resources.\n        \n Valid resource types include:\n\n  *  deployments\n  *  daemonsets\n  *  statefulsets\n\nExamples:\n  # Rollback to the previous deployment\n  kubectl rollout undo deployment/abc\n  \n  # Check the rollout status of a daemonset\n  kubectl rollout status daemonset/foo\n  \n  # Restart a deployment\n  kubectl rollout restart deployment/abc\n  \n  # Restart deployments with the 'app=nginx' label\n  kubectl rollout restart deployment --selector=app=nginx\n\nAvailable Commands:\n  history       View rollout history\n  pause         Mark the provided resource as paused\n  restart       Restart a resource\n  resume        Resume a paused resource\n  status        Show the status of the rollout\n  undo          Undo a previous rollout\n\nUsage:\n  kubectl rollout SUBCOMMAND [options]\n\nUse \"kubectl rollout <command> --help\" for more information about a given command.\nUse \"kubectl options\" for a list of global command-line options (applies to all commands).\n";
+
+// Each subcommand knows its own flags and refuses the others: `rollout undo --revision=2` is
+// "unknown flag: --revision" (the simulator rolled back until 21 Dec 2026).
+const ROLLOUT_FLAGS = {
+  status: { watch: { short: "w", type: "bool", default: true }, timeout: { type: "string" }, revision: { type: "int", default: 0 } },
+  history: { revision: { type: "int", default: 0 } },
+  undo: { "to-revision": { type: "int", default: 0 } },
+};
+
 async function cmdRollout(state, args, io) {
   const [sub, ...rest] = args;
-  const { flags, positional } = parseFlags(
-    rest,
-    {
-      ...NS_FLAGS,
-      watch: { short: "w", type: "bool", default: true },
-      timeout: { type: "string" },
-      revision: { type: "int", default: 0 },
-      "to-revision": { type: "int", default: 0 },
-    },
-    `kubectl rollout ${sub ?? ""}`.trim(),
-  );
-  if (!["status", "history", "undo", "restart"].includes(sub)) {
-    throw new CmdError(`kubectl-sim supports rollout status, history, undo and restart`);
+  if (sub === undefined) {
+    io.err(ROLLOUT_HELP);
+    return 1;
   }
-  // `rollout restart` with nothing after it ends without the usual "See …" line (k3s v1.34.1)
-  if (sub === "restart" && positional.length === 0) throw new CmdError("required resource not specified");
+  const { flags, positional } = parseFlags(rest, { ...NS_FLAGS, ...(ROLLOUT_FLAGS[sub] ?? {}) }, `kubectl rollout ${sub}`);
+  flags.revision ??= 0;
+  flags["to-revision"] ??= 0;
+  flags.watch ??= true;
+  if (!["status", "history", "undo", "restart", "pause", "resume"].includes(sub)) {
+    // kubectl names everything it was given (k3s v1.34.1, 21 Dec 2026)
+    throw new CmdError(`unknown command "${args.join(" ")}"\nSee 'kubectl rollout -h' for help and examples`);
+  }
+  // `rollout restart|history|undo|pause|resume` with nothing after it ends without the usual
+  // "See …" line (k3s v1.34.1, 20 and 21 Dec 2026)
+  if (positional.length === 0) throw new CmdError("required resource not specified");
+  // `rollout history deployment`: the history of every deployment, one after another
+  if (sub === "history" && positional.length === 1 && !positional[0].includes("/")) {
+    const type = typeOrThrow(positional[0]);
+    if (type.kind === "Deployment") {
+      const all = (await listItems(state.cluster, type, ns(state, flags))).sort((a, b) => a.metadata.name.localeCompare(b.metadata.name));
+      // with no deployment at all it prints nothing, and that is not an error
+      for (const d of all) await cmdRollout(state, [sub, `${positional[0]}/${d.metadata.name}`, ...rest.filter((a) => a !== positional[0])], io);
+      return 0;
+    }
+  }
   const { t, name } = singleTarget(positional, `rollout ${sub}`);
+  if (sub === "pause" || sub === "resume") {
+    // the object is looked up before its kind is judged: `rollout pause pod nope` is NotFound
+    const live = await readOrNotFound(state, t, ns(state, flags), name);
+    if (t.kind !== "Deployment") throw new CmdError(`${t.resource} "${name}" ${sub === "pause" ? "pausing" : "resuming"} is not supported`);
+    const paused = Boolean(live.spec?.paused);
+    if (sub === "pause" && paused) throw new CmdError(`${qualifiedResource(t)} "${name}" is already paused`);
+    if (sub === "resume" && !paused) throw new CmdError(`${qualifiedResource(t)} "${name}" is not paused`);
+    await updateWithRetry(state, t, ns(state, flags), name, (obj) => {
+      if (sub === "pause") obj.spec.paused = true;
+      else delete obj.spec.paused;
+    });
+    io.out(`${kindString(t)}/${name} ${sub === "pause" ? "paused" : "resumed"}\n`);
+    await letControllersReact();
+    // resumed: the ReplicaSet for the template that was waiting is made at once (as after an undo)
+    if (sub === "resume") {
+      await untilControllers(async () => {
+        const now = await readOrNotFound(state, t, ns(state, flags), name);
+        return Boolean(newAndOld(state, now, await deploymentReplicaSets(state, now)).newRS);
+      });
+    }
+    return 0;
+  }
   if (t.kind !== "Deployment" && sub === "restart") throw new CmdError(`${t.resource} "${name}" restarting is not supported`);
-  if (t.kind !== "Deployment") throw new CmdError(`no ${sub === "status" ? "status viewer" : sub === "history" ? "history viewer" : "rollbacker"} has been implemented for "${kindString(t)}"`);
+  // the history viewer names the kind with its capital letter ("Pod": k3s v1.34.1, 21 Dec 2026)
+  if (t.kind !== "Deployment" && sub === "history") throw new CmdError(`no history viewer has been implemented for "${t.kind}"`);
+  if (t.kind !== "Deployment") throw new CmdError(`no ${sub === "status" ? "status viewer" : "rollbacker"} has been implemented for "${kindString(t)}"`);
   const namespace = ns(state, flags);
   let d = await readOrNotFound(state, t, namespace, name);
 
   if (sub === "status") {
+    // --revision pins the status to one revision; any other than the current one is an error
+    if (flags.revision > 0) {
+      const running = Number(revisionShown(d, await deploymentReplicaSets(state, d)).metadata?.annotations?.[REVISION] ?? 0);
+      if (running !== flags.revision) throw new CmdError(`desired revision (${flags.revision}) is different from the running revision (${running})`);
+    }
     const timeout = parseDuration(flags.timeout);
     const deadline = now(state) + (timeout || state.maxWaitMs);
     let last = "";
@@ -1817,7 +1994,7 @@ async function cmdRollout(state, args, io) {
   // undo — client-side, as kubectl/pkg/polymorphichelpers/rollback.go
   const toRevision = flags["to-revision"];
   let target;
-  if (toRevision > 0) {
+  if (toRevision !== 0) {
     target = sets.find((rs) => rev(rs) === toRevision);
     if (!target) throw new CmdError(`unable to find specified revision ${toRevision} in history`);
   } else {
@@ -1841,6 +2018,13 @@ async function cmdRollout(state, args, io) {
     obj.metadata.annotations = ann;
   });
   io.out(`${kindString(t)}/${name} rolled back\n`);
+  // On a real cluster the deployment controller gives the ReplicaSet it goes back to the next
+  // revision number within milliseconds: `rollout history` typed right after an undo already
+  // reads 2, 3, 4 (k3s v1.34.1, 21 Dec 2026). Here the controller needs turns of the event loop,
+  // not time, and with none between two commands the history still read 1, 2, 3.
+  const next = Math.max(0, ...sets.map(rev).filter(Number.isFinite)) + 1;
+  const rsType = findType("replicasets");
+  await untilControllers(async () => rev(await rsType.read(state.cluster, namespace, target.metadata.name).catch(() => null) ?? {}) >= next);
   return 0;
 }
 
@@ -1911,7 +2095,7 @@ Basic Commands:
   delete          Delete resources by file names, resource names, or label selector
 
 Deploy Commands:
-  rollout         Manage the rollout of a resource (status, history, undo, restart)
+  rollout         Manage the rollout of a resource (status, history, undo, restart, pause, resume)
   scale           Set a new size for a deployment or replica set
 
 Troubleshooting and Debugging Commands:
@@ -1921,6 +2105,9 @@ Troubleshooting and Debugging Commands:
 
 Advanced Commands:
   apply           Apply a configuration to a resource by file name
+
+Settings Commands:
+  annotate        Update the annotations on a resource
 
 Other Commands:
   api-resources   Print the supported API resources on the server
@@ -1941,6 +2128,7 @@ const COMMANDS = {
   run: cmdRun,
   scale: cmdScale,
   set: cmdSet,
+  annotate: cmdAnnotate,
   top: cmdTop,
   expose: cmdExpose,
   delete: cmdDelete,
