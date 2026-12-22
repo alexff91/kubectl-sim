@@ -40,6 +40,8 @@ export const COLUMNS = {
     wideAll: ["LAST SEEN", "TYPE", "REASON", "OBJECT", "SUBOBJECT", "SOURCE", "MESSAGE", "FIRST SEEN", "COUNT", "NAME"],
   },
   ConfigMap: { base: ["NAME", "DATA", "AGE"], wide: [] },
+  Ingress: { base: ["NAME", "CLASS", "HOSTS", "ADDRESS", "PORTS", "AGE"], wide: [] },
+  IngressClass: { base: ["NAME", "CONTROLLER", "PARAMETERS", "AGE"], wide: [] },
   Secret: { base: ["NAME", "TYPE", "DATA", "AGE"], wide: [] },
 };
 
@@ -139,6 +141,20 @@ export function makePortString(ports = []) {
     .join(",");
 }
 
+// loadBalancerStatusStringer: the addresses, cut to 16 characters unless -o wide
+function loadBalancerString(status, wide) {
+  const list = [...new Set((status?.loadBalancer?.ingress ?? []).map((i) => i.ip || i.hostname).filter(Boolean))].sort();
+  const r = list.join(",");
+  return !wide && r.length > 16 ? r.slice(0, 13) + "..." : r;
+}
+
+// printIngress: up to three hosts, then " + N more..."; no host at all is "*"; 443 only with tls
+export function ingressRow(ing, wide, now) {
+  const hosts = (ing.spec?.rules ?? []).map((r) => r.host).filter(Boolean);
+  const shown = hosts.length === 0 ? "*" : hosts.length > 3 ? `${hosts.slice(0, 3).join(",")} + ${hosts.length - 3} more...` : hosts.join(",");
+  return [ing.metadata.name, ing.spec?.ingressClassName ?? "<none>", shown, loadBalancerString(ing.status, wide), (ing.spec?.tls ?? []).length ? "80, 443" : "80", since(ing.metadata.creationTimestamp, now)];
+}
+
 function externalIP(svc) {
   const type = svc.spec?.type ?? "ClusterIP";
   const ext = svc.spec?.externalIPs ?? [];
@@ -147,6 +163,8 @@ function externalIP(svc) {
     const lb = (svc.status?.loadBalancer?.ingress ?? []).map((i) => i.ip || i.hostname).filter(Boolean);
     const all = [...lb, ...ext];
     return all.length ? all.join(",") : "<pending>";
+    // (kubectl cuts a list of addresses longer than 16 characters unless -o wide; a cluster of
+    // one node, which is what the Ingress lessons run on, never gets there)
   }
   if (type === "ExternalName") return svc.spec?.externalName ?? "";
   return "<unknown>";
@@ -241,6 +259,10 @@ export function rowFor(obj, wide, now) {
       return nodeRow(obj, wide, now);
     case "Event":
       return eventRow(obj, wide, now);
+    case "Ingress":
+      return ingressRow(obj, wide, now);
+    case "IngressClass":
+      return [obj.metadata.name, obj.spec?.controller ?? "", obj.spec?.parameters ? `${obj.spec.parameters.kind}/${obj.spec.parameters.name}` : "<none>", since(obj.metadata.creationTimestamp, now)];
     case "ConfigMap":
       return [obj.metadata.name, String(Object.keys(obj.data ?? {}).length + Object.keys(obj.binaryData ?? {}).length), since(obj.metadata.creationTimestamp, now)];
     case "Secret":

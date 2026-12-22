@@ -23,14 +23,14 @@ import {
   encodeBase64,
 } from "./resources.js";
 import { headers, rowFor, aggregateEvents, firstSeenOrder } from "./printers.js";
-import { describePod, describeDeployment, describeReplicaSet, describeService, describeEndpointSlice, describeNode, canonicalQuantity, SIM_PREFIX } from "./describe.js";
+import { describePod, describeDeployment, describeReplicaSet, describeService, describeEndpointSlice, describeNode, describeIngress, formatEndpoints, canonicalQuantity, SIM_PREFIX } from "./describe.js";
 import { installCompat, advance, containerLog, settle } from "./sim.js";
 import { createMemoryFs } from "./vfs.js";
 import { validate, unknownFields, decodeError, resourceWarnings } from "./validate.js";
 import { quantityError } from "./quantity.js";
 import { applyDefaults } from "./defaults.js";
 
-export const VERSION = "0.1.7";
+export const VERSION = "0.1.8";
 const LAST_APPLIED = "kubectl.kubernetes.io/last-applied-configuration";
 const REVISION = "deployment.kubernetes.io/revision";
 const CHANGE_CAUSE = "kubernetes.io/change-cause";
@@ -92,6 +92,10 @@ export function createKubectl(cluster, options = {}) {
         io.out(HELP);
         return out;
       }
+      // a namespace written before the command (`kubectl -n kube-system get pods`) is the same
+      // flag after it
+      while ((args[0] === "-n" || args[0] === "--namespace") && args.length > 2) args = [args[2], args[0], args[1], ...args.slice(3)];
+      if (/^(-n|--namespace)=/.test(args[0] ?? "") && args.length > 1) args = [args[1], args[0], ...args.slice(2)];
       const [cmd, ...rest] = args;
       const handler = COMMANDS[cmd];
       if (!handler) throw new CmdError(`unknown command "${cmd}" for "kubectl"\n\nDid you mean this?\n${suggest(cmd)}`);
@@ -576,6 +580,33 @@ async function describeOne(state, t, obj) {
     return describeService(obj, slices, events, now(state));
   }
   if (t.kind === "EndpointSlice") return describeEndpointSlice(obj, events, now(state));
+  if (t.kind === "Ingress") {
+    // what stands in brackets after each "service:port": the addresses behind the Service
+    const namespace = obj.metadata.namespace;
+    const services = await listItems(state.cluster, findType("services"), namespace);
+    const slices = await state.cluster.api.discoveryv1
+      .listNamespacedEndpointSlice({ namespace })
+      .then((l) => l.items)
+      .catch(() => []);
+    const backendOf = (b) => {
+      const svc = services.find((x) => x.metadata.name === b.service.name);
+      if (!svc) return `<error: services "${b.service.name}" not found>`;
+      const want = b.service.port ?? {};
+      const ports = svc.spec?.ports ?? [];
+      // a port the Service does not have still lists the Service's pods (seen with 8080 against 80)
+      const port = ports.find((x) => (want.name ? x.name === want.name : x.port === want.number)) ?? ports[0] ?? {};
+      const text = formatEndpoints(slices.filter((x) => x.metadata?.labels?.["kubernetes.io/service-name"] === svc.metadata.name), port);
+      return text === "<none>" ? "" : text;
+    };
+    return describeIngress(obj, backendOf, events, now(state));
+  }
+  if (t.kind === "IngressClass") {
+    const pad = (k) => (k + ":").padEnd(14);
+    const labels = Object.entries(obj.metadata.labels ?? {}).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, v]) => `${k}=${v}`);
+    const notes = Object.entries(obj.metadata.annotations ?? {}).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, v]) => `${k}: ${v}`);
+    const block = (k, list) => `${pad(k)}${list.length ? list.join("\n" + " ".repeat(14)) : "<none>"}\n`;
+    return `${pad("Name")}${obj.metadata.name}\n${block("Labels", labels)}${block("Annotations", notes)}${pad("Controller")}${obj.spec?.controller ?? ""}\n${pad("Events")}<none>\n`;
+  }
   if (t.kind === "Node") {
     // every pod on the node that has not finished, all namespaces, by namespace and name
     const pods = (await listItems(state.cluster, findType("pods"), undefined)).filter((p) => p.spec?.nodeName === obj.metadata.name && p.status?.phase !== "Succeeded" && p.status?.phase !== "Failed");
@@ -909,7 +940,7 @@ async function nsExists(state, namespace) {
 
 async function applyObject(state, t, namespace, desired) {
   const withAnnotation = structuredClone(desired);
-  if (t.kind === "ConfigMap" || t.kind === "Secret") {
+  if (t.kind === "ConfigMap" || t.kind === "Secret" || t.kind === "Ingress") {
     // kubectl writes the object it was given, keys sorted, with an (empty) annotations map
     const given = stripLastApplied(desired);
     given.metadata = { annotations: {}, ...given.metadata };
@@ -941,11 +972,13 @@ async function applyObject(state, t, namespace, desired) {
 }
 
 async function cmdApply(state, args, io) {
-  const { flags } = parseFlags(
+  const { flags, positional } = parseFlags(
     args,
     { ...NS_FLAGS, filename: { short: "f", type: "array" }, recursive: { short: "R", type: "bool" }, "dry-run": { type: "string" }, output: { short: "o", type: "string" } },
     "kubectl apply",
   );
+  // `kubectl apply web.yaml`, the -f forgotten (k3s v1.34.1, 22 Dec 2026)
+  if (positional.length) throw new CmdError(`Unexpected args: [${positional.join(" ")}]\nSee 'kubectl apply -h' for help and examples`);
   if (flags.filename.length === 0) throw new CmdError("must specify one of -f and -k");
   return applyOrCreateFiles(state, flags, io, "apply");
 }
@@ -1003,7 +1036,7 @@ async function applyOrCreateFiles(state, flags, io, mode) {
         } catch {
           same = false;
         }
-      } else if (mode === "apply" && (t.kind === "ConfigMap" || t.kind === "Secret")) {
+      } else if (mode === "apply" && (t.kind === "ConfigMap" || t.kind === "Secret" || t.kind === "Ingress")) {
         // made by `kubectl create`, so there is nothing to compare with (k3s v1.34.1, 18 Dec 2026)
         io.err(
           `Warning: resource ${t.resource}/${name} is missing the kubectl.kubernetes.io/last-applied-configuration annotation which is required by kubectl apply. kubectl apply should only be used on resources created declaratively by either kubectl create --save-config or kubectl apply. The missing annotation will be patched automatically.\n`,
@@ -1237,7 +1270,76 @@ Use "kubectl create secret <command> --help" for more information about a given 
 Use "kubectl options" for a list of global command-line options (applies to all commands).
 `;
 
+// `kubectl create ingress NAME --rule=host/path=service:port[,tls[=secret]]` (create_ingress.go).
+// Its own flags and nothing else: `--rules` is an unknown flag, `--image` too.
+const INGRESS_RULE = /^([\w*\-.]*)(\/.*)=([\w-]+):([\w-]+)(,tls(?:=([\w-]+))?)?$/;
+async function createIngress(state, args, io) {
+  const { flags, positional } = parseFlags(
+    args,
+    { ...NS_FLAGS, rule: { type: "array" }, class: { type: "string" }, "default-backend": { type: "string" }, annotation: { type: "array" }, "dry-run": { type: "string" }, output: { short: "o", type: "string" } },
+    "kubectl create ingress",
+  );
+  const names = positional.slice(1);
+  if (names.length !== 1) throw new CmdError(`exactly one NAME is required, got ${names.length}\nSee 'kubectl create ingress -h' for help and examples`);
+  const name = names[0];
+  if (!flags["default-backend"] && flags.rule.length === 0) {
+    throw new CmdError("not enough information provided: every ingress has to either specify a default-backend (which catches all traffic) or a list of rules (which catch specific paths)");
+  }
+  const backendPort = (text) => (/^\d+$/.test(text) ? { number: Number(text) } : { name: text });
+  const spec = {};
+  if (flags.class !== undefined) spec.ingressClassName = flags.class;
+  if (flags["default-backend"]) {
+    const m = /^([\w-]+):([\w-]+)$/.exec(flags["default-backend"]);
+    if (!m) throw new CmdError(`default-backend should be in format servicename:serviceport`);
+    spec.defaultBackend = { service: { name: m[1], port: backendPort(m[2]) } };
+  }
+  const rules = [];
+  const tls = [];
+  for (const text of flags.rule) {
+    const m = INGRESS_RULE.exec(text);
+    if (!m) throw new CmdError(`rule ${text} is invalid and should be in format host/path=svcname:svcport[,tls[=secret]]`);
+    const [, host, rawPath, svc, port, isTls, secret] = m;
+    // a path that ends in * is a Prefix of what stands before the star; any other is Exact
+    const prefix = rawPath.endsWith("*");
+    const path = { backend: { service: { name: svc, port: backendPort(port) } }, path: prefix ? rawPath.slice(0, -1) : rawPath, pathType: prefix ? "Prefix" : "Exact" };
+    let rule = rules.find((r) => (r.host ?? "") === host);
+    if (!rule) rules.push((rule = { ...(host ? { host } : {}), http: { paths: [] } }));
+    rule.http.paths.push(path);
+    if (isTls) {
+      const entry = tls.find((t) => (t.secretName ?? "") === (secret ?? ""));
+      if (entry) entry.hosts.push(host);
+      else tls.push({ hosts: [host], ...(secret ? { secretName: secret } : {}) });
+    }
+  }
+  if (rules.length) spec.rules = rules;
+  if (tls.length) spec.tls = tls;
+  const annotations = {};
+  for (const a of flags.annotation) {
+    const eq = a.indexOf("=");
+    if (eq <= 0) throw new CmdError(`annotation ${a} is invalid and should be in format key=[value]`);
+    annotations[a.slice(0, eq)] = a.slice(eq + 1);
+  }
+  const obj = {
+    apiVersion: "networking.k8s.io/v1",
+    kind: "Ingress",
+    metadata: { ...(Object.keys(annotations).length ? { annotations } : {}), name, ...(flags.namespace ? { namespace: ns(state, flags) } : {}) },
+    spec,
+    status: { loadBalancer: {} },
+  };
+  try {
+    return await createAndReport(state, flags, io, findType("ingresses"), obj);
+  } catch (e) {
+    // error: failed to create ingress: Ingress.networking.k8s.io "bad" is invalid: spec.rules[0].host: …
+    if (e instanceof InvalidError) throw new CmdError(`failed to create ingress: ${e.message.replace(/^The Ingress /, "Ingress.networking.k8s.io ")}`);
+    if (e instanceof ServerError) throw new CmdError(`failed to create ingress: ${e.message}`);
+    throw e;
+  }
+}
+
 async function cmdCreate(state, args, io) {
+  // the subcommand is the first word that is not a flag or a namespace flag's value
+  const words = args.filter((a, i) => !a.startsWith("-") && !["-n", "--namespace"].includes(args[i - 1]));
+  if (words[0] === "ingress" || words[0] === "ing") return createIngress(state, args, io);
   const spec = {
     ...NS_FLAGS,
     filename: { short: "f", type: "array" },
@@ -1439,7 +1541,12 @@ async function cmdScale(state, args, io) {
   if (!args.some((a) => a === "--replicas" || a.startsWith("--replicas="))) throw new CmdError('required flag(s) "replicas" not set');
   if (flags.replicas < 0) throw new CmdError("The --replicas=COUNT flag is required, and COUNT must be greater than or equal to 0");
   const { t, name } = singleTarget(positional, "scale");
-  if (t.kind !== "Deployment" && t.kind !== "ReplicaSet") throw new CmdError(`cannot scale ${t.resource}: only deployments and replicasets can be scaled in kubectl-sim`);
+  // a kind without a scale subresource: the API server has nothing at that address
+  // (k3s v1.34.1, 22 Dec 2026, for an Ingress, a Pod and a Service)
+  if (t.kind !== "Deployment" && t.kind !== "ReplicaSet") {
+    io.err("Error from server (NotFound): the server could not find the requested resource\n");
+    return 1;
+  }
   const namespace = ns(state, flags);
   // A missing object is kubectl's own error here, not the server's (k3s v1.34.1):
   // error: no objects passed to scale deployments.apps "nope" not found

@@ -241,6 +241,7 @@ export function decodeError(obj) {
       for (const e of Array.isArray(c?.env) ? c.env : []) if (jsonType(e?.value)) return `json: cannot unmarshal ${jsonType(e.value)} into Go struct field EnvVar.spec.containers.env.value of type string`;
     }
   }
+  if (obj?.kind === "Ingress") return ingressDecodeError(obj);
   return quantityDecodeError(obj);
 }
 
@@ -268,8 +269,51 @@ export function base64ErrorAt(text) {
   return undefined;
 }
 
+// An Ingress written the way networking.k8s.io/v1beta1 had it (serviceName, servicePort) is the
+// usual one: unknown fields, named with their whole path (k3s v1.34.1, 22 Dec 2026).
+const INGRESS_BACKEND_FIELDS = ["resource", "service"];
+const INGRESS_PATH_FIELDS = ["backend", "path", "pathType"];
+function ingressPaths(obj, visit) {
+  const spec = obj?.spec && typeof obj.spec === "object" ? obj.spec : {};
+  (Array.isArray(spec.rules) ? spec.rules : []).forEach((r, i) => {
+    (Array.isArray(r?.http?.paths) ? r.http.paths : []).forEach((p, j) => visit(p ?? {}, `spec.rules[${i}].http.paths[${j}]`));
+  });
+}
+function unknownIngressFields(obj) {
+  const out = [];
+  const spec = obj?.spec && typeof obj.spec === "object" ? obj.spec : {};
+  for (const k of Object.keys(spec)) if (!["defaultBackend", "ingressClassName", "rules", "tls"].includes(k)) out.push(`spec.${k}`);
+  (Array.isArray(spec.rules) ? spec.rules : []).forEach((r, i) => {
+    for (const k of Object.keys(r ?? {})) if (!["host", "http"].includes(k)) out.push(`spec.rules[${i}].${k}`);
+  });
+  ingressPaths(obj, (p, at) => {
+    for (const k of Object.keys(p)) if (!INGRESS_PATH_FIELDS.includes(k)) out.push(`${at}.${k}`);
+    const b = p.backend && typeof p.backend === "object" ? p.backend : {};
+    for (const k of Object.keys(b)) if (!INGRESS_BACKEND_FIELDS.includes(k)) out.push(`${at}.backend.${k}`);
+    const svc = b.service && typeof b.service === "object" ? b.service : {};
+    for (const k of Object.keys(svc)) if (!["name", "port"].includes(k)) out.push(`${at}.backend.service.${k}`);
+    const port = svc.port && typeof svc.port === "object" ? svc.port : {};
+    for (const k of Object.keys(port)) if (!["name", "number"].includes(k)) out.push(`${at}.backend.service.port.${k}`);
+  });
+  return out;
+}
+function ingressDecodeError(obj) {
+  let found;
+  const FIELD = "spec.rules.IngressRuleValue.http.paths.backend.service.port";
+  ingressPaths(obj, (p) => {
+    const port = p.backend?.service?.port;
+    if (found || port === undefined || port === null) return;
+    const kind = (v) => (typeof v === "number" ? "number" : typeof v === "string" ? "string" : typeof v === "boolean" ? "bool" : undefined);
+    if (typeof port !== "object") found = `json: cannot unmarshal ${kind(port)} into Go struct field IngressServiceBackend.${FIELD} of type v1.ServiceBackendPort`;
+    else if (port.number !== undefined && typeof port.number !== "number") found = `json: cannot unmarshal ${kind(port.number)} into Go struct field ServiceBackendPort.${FIELD}.number of type int32`;
+    else if (port.name !== undefined && typeof port.name !== "string") found = `json: cannot unmarshal ${kind(port.name)} into Go struct field ServiceBackendPort.${FIELD}.name of type string`;
+  });
+  return found;
+}
+
 export function unknownFields(obj) {
   const out = [];
+  if (obj?.kind === "Ingress") return unknownIngressFields(obj);
   if (obj?.kind === "Pod") return unknownEnvFields(obj.spec, "spec");
   if (obj?.kind === "Deployment" || obj?.kind === "ReplicaSet") {
     // a figure written one level too high (strategy.maxSurge) is an unknown field, not a setting
@@ -342,6 +386,55 @@ function strategyErrors(strategy) {
   return errs;
 }
 
+// ValidateIngress, in the API server's words (k3s v1.34.1, 22 Dec 2026).
+const SUBDOMAIN_RULE =
+  "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')";
+const LABEL_1035_RULE =
+  "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')";
+export const INGRESS_PATH_TYPES = ["Exact", "ImplementationSpecific", "Prefix"];
+function ingressBackendErrors(backend, at) {
+  const errs = [];
+  if (!backend || typeof backend !== "object" || (!backend.service && !backend.resource)) return [`${at}: Invalid value: "": resource or service backend is required`];
+  if (!backend.service) return errs;
+  const name = backend.service.name ?? "";
+  if (!name) errs.push(`${at}.service.name: Required value`);
+  else if (!DNS1035_LABEL.test(name)) errs.push(`${at}.service.name: Invalid value: "${name}": ${LABEL_1035_RULE}`);
+  const port = backend.service.port ?? {};
+  const hasName = typeof port.name === "string" && port.name !== "";
+  const hasNumber = typeof port.number === "number" && port.number !== 0;
+  if (hasName && hasNumber) errs.push(`${at}: Invalid value: "": cannot set both port name & port number`);
+  else if (!hasName && !hasNumber) errs.push(`${at}: Required value: port name or number is required`);
+  else if (hasNumber && (port.number < 1 || port.number > 65535)) errs.push(`${at}.service.port.number: Invalid value: ${port.number}: must be between 1 and 65535, inclusive`);
+  return errs;
+}
+function ingressErrors(obj) {
+  const errs = [];
+  const spec = obj.spec ?? {};
+  const rules = Array.isArray(spec.rules) ? spec.rules : [];
+  if (rules.length === 0 && !spec.defaultBackend) return ["spec: Invalid value: null: either `defaultBackend` or `rules` must be specified"];
+  if (spec.defaultBackend) errs.push(...ingressBackendErrors(spec.defaultBackend, "spec.defaultBackend"));
+  rules.forEach((r, i) => {
+    const host = r?.host ?? "";
+    if (host) {
+      if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) errs.push(`spec.rules[${i}].host: Invalid value: "${host}": must be a DNS name, not an IP address`);
+      else if (!DNS1123.test(host.startsWith("*.") ? host.slice(2) : host)) errs.push(`spec.rules[${i}].host: Invalid value: "${host}": ${SUBDOMAIN_RULE}`);
+    }
+    (Array.isArray(r?.http?.paths) ? r.http.paths : []).forEach((p, j) => {
+      const at = `spec.rules[${i}].http.paths[${j}]`;
+      const type = p?.pathType;
+      if (type === undefined || type === null || type === "") errs.push(`${at}.pathType: Required value: pathType must be specified`);
+      else if (!INGRESS_PATH_TYPES.includes(type)) errs.push(`${at}.pathType: Unsupported value: "${type}": supported values: ${INGRESS_PATH_TYPES.map((t) => `"${t}"`).join(", ")}`);
+      else {
+        const path = p?.path ?? "";
+        // ImplementationSpecific may leave the path out; Exact and Prefix need one that starts with /
+        if (!(type === "ImplementationSpecific" && path === "") && !String(path).startsWith("/")) errs.push(`${at}.path: Invalid value: "${path}": must be an absolute path`);
+      }
+      errs.push(...ingressBackendErrors(p?.backend, `${at}.backend`));
+    });
+  });
+  return errs;
+}
+
 // Returns the text after `The <Kind> "<name>" is invalid: `, or undefined. One cause is printed
 // on the same line, several as a list of "* cause" lines (kubectl v1.34, k3s 17 Dec 2026).
 export function validate(obj) {
@@ -371,6 +464,7 @@ export function validate(obj) {
   }
   if (obj.kind === "Pod") errs.push(...podSpecErrors(obj.spec, "spec"));
   if (obj.kind === "Service") errs.push(...serviceErrors(obj));
+  if (obj.kind === "Ingress") errs.push(...ingressErrors(obj));
   if (errs.length === 0) return undefined;
   if (errs.length === 1) return errs[0];
   return "\n" + errs.map((e) => `* ${e}`).join("\n");

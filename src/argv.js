@@ -87,7 +87,8 @@ export function parseFlags(args, spec, commandPath) {
       } else if (eq >= 0) {
         set(name, a.slice(eq + 1), `--${name}`);
       } else {
-        if (i + 1 >= args.length) throw new UsageError(`flag needs an argument: --${name}`);
+        // cobra adds the same hint as for an unknown flag (k3s v1.34.1, 22 Dec 2026)
+        if (i + 1 >= args.length) throw new UsageError(`flag needs an argument: --${name}\nSee '${commandPath} --help' for usage.`);
         set(name, args[++i], `--${name}`);
       }
       continue;
@@ -112,7 +113,7 @@ export function parseFlags(args, spec, commandPath) {
         let value = a.slice(j + 1);
         if (value.startsWith("=")) value = value.slice(1);
         if (value === "") {
-          if (i + 1 >= args.length) throw new UsageError(`flag needs an argument: '${ch}' in -${ch}`);
+          if (i + 1 >= args.length) throw new UsageError(`flag needs an argument: '${ch}' in -${ch}\nSee '${commandPath} --help' for usage.`);
           value = args[++i];
         }
         set(name, value, `-${ch}`);

@@ -209,11 +209,15 @@ test("validation errors a real API server would return", async () => {
   const r = await run("kubectl apply -f bad.yaml");
   assert.equal(r.code, 1);
   assert.equal(r.stderr, 'The Deployment "bad" is invalid: spec.template.metadata.labels: Invalid value: {"app":"two"}: `selector` does not match template `labels`\n');
-  sim.fs.writeFile("ing.yaml", "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  name: web\n");
+  // a kind the cluster has, in a version it no longer serves (k3s v1.34.1, 22 Dec 2026)
+  sim.fs.writeFile("ing.yaml", "apiVersion: extensions/v1beta1\nkind: Ingress\nmetadata:\n  name: web\n");
   assert.equal(
     (await run("kubectl apply -f ing.yaml")).stderr,
-    'error: resource mapping not found for name: "web" namespace: "" from "ing.yaml": no matches for kind "Ingress" in version "networking.k8s.io/v1"\nensure CRDs are installed first\n',
+    'error: resource mapping not found for name: "web" namespace: "" from "ing.yaml": no matches for kind "Ingress" in version "extensions/v1beta1"\nensure CRDs are installed first\n',
   );
+  // and a kind this simulator does not have at all
+  sim.fs.writeFile("job.yaml", "apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: web\n");
+  assert.match((await run("kubectl apply -f job.yaml")).stderr, /no matches for kind "CronJob" in version "batch\/v1"\nensure CRDs are installed first\n$/);
   sim.fs.writeFile("old.yaml", WEB.replace("apps/v1", "extensions/v1beta1"));
   assert.match((await run("kubectl apply -f old.yaml")).stderr, /no matches for kind "Deployment" in version "extensions\/v1beta1"/);
   sim.fs.writeFile("indent.yaml", "apiVersion: v1\nkind: Pod\nmetadata:\n  name: x\n   labels:\n    app: x\n");

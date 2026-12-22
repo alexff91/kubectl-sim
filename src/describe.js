@@ -499,6 +499,8 @@ export function describeService(svc, slices, events, now) {
   w.write(0, `IP:\t${spec.clusterIP ?? ""}\n`);
   const ips = spec.clusterIPs ?? (spec.clusterIP ? [spec.clusterIP] : []);
   w.write(0, `IPs:\t${ips.length ? ips.join(",") : "<none>"}\n`);
+  const lb = (svc.status?.loadBalancer?.ingress ?? []).filter((i) => i.ip || i.hostname);
+  if (lb.length) w.write(0, `LoadBalancer Ingress:\t${lb.map((i) => `${i.ip || i.hostname}${i.ipMode ? ` (${i.ipMode})` : ""}`).join(", ")}\n`);
   for (const p of spec.ports ?? []) {
     const name = p.name || "<unset>";
     const proto = p.protocol ?? "TCP";
@@ -511,6 +513,42 @@ export function describeService(svc, slices, events, now) {
   w.write(0, `Session Affinity:\t${spec.sessionAffinity ?? "None"}\n`);
   if (type === "NodePort" || type === "LoadBalancer") w.write(0, `External Traffic Policy:\t${spec.externalTrafficPolicy ?? "Cluster"}\n`);
   w.write(0, `Internal Traffic Policy:\t${spec.internalTrafficPolicy ?? "Cluster"}\n`);
+  describeEvents(events, w, now);
+  return w.toString();
+}
+
+// describeIngressV1 (k3s v1.34.1, 22 Dec 2026). `backendOf(backend)` gives the text in brackets
+// after "name:port": the pods' addresses, nothing at all for a Service without a ready pod, or
+// <error: services "x" not found>.
+export function describeIngress(ing, backendOf, events, now) {
+  const w = new PrefixWriter();
+  const spec = ing.spec ?? {};
+  const port = (b) => b?.service?.port?.name || b?.service?.port?.number;
+  const backendString = (b) => (b?.service ? `${b.service.name}:${port(b)} (${backendOf(b)})` : "<default>");
+  const address = [...new Set((ing.status?.loadBalancer?.ingress ?? []).map((i) => i.ip || i.hostname).filter(Boolean))].sort().join(",");
+  w.write(0, `Name:\t${ing.metadata.name}\n`);
+  printLabelsMultiline(w, "Labels", ing.metadata.labels);
+  w.write(0, `Namespace:\t${ing.metadata.namespace}\n`);
+  w.write(0, `Address:\t${address}\n`);
+  w.write(0, `Ingress Class:\t${spec.ingressClassName ?? "<none>"}\n`);
+  const def = spec.defaultBackend ? backendString(spec.defaultBackend) : "<default>";
+  w.write(0, `Default backend:\t${def}\n`);
+  if ((spec.tls ?? []).length) {
+    w.write(0, "TLS:\n");
+    for (const t of spec.tls) w.write(1, `${t.secretName ? t.secretName : "SNI routes"} terminates ${(t.hosts ?? []).join(",")}\n`);
+  }
+  w.write(0, "Rules:\n");
+  w.write(1, "Host\tPath\tBackends\n");
+  w.write(1, "----\t----\t--------\n");
+  let count = 0;
+  for (const rule of spec.rules ?? []) {
+    if (!rule.http) continue;
+    count++;
+    w.write(1, `${rule.host || "*"}\t\n`);
+    for (const p of rule.http.paths ?? []) w.write(2, `\t${p.path ?? ""} \t${backendString(p.backend)}\n`);
+  }
+  if (count === 0) w.write(1, `*\t*\t${def}\n`);
+  printAnnotationsMultiline(w, "Annotations", ing.metadata.annotations);
   describeEvents(events, w, now);
   return w.toString();
 }
@@ -548,7 +586,7 @@ export function describeEndpointSlice(s, events, now) {
 }
 
 // formatEndpointSlices: up to three ready "ip:port", then " + N more...".
-function formatEndpoints(slices, svcPort) {
+export function formatEndpoints(slices, svcPort) {
   if (!slices || slices.length === 0) return "<none>";
   const list = [];
   let count = 0;

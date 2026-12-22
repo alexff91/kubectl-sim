@@ -16,7 +16,7 @@
 
 import { Cluster } from "@ngrok/webernetes";
 import { isOOMKilled } from "./oom.js";
-import { courseImages, noteCaller, imageEnv } from "./images.js";
+import { courseImages, noteCaller, imageEnv, bindIngresses, TRAEFIK_IMAGE, TRAEFIK_VERSION, INGRESS_CLASS } from "./images.js";
 import { createMemoryFs } from "./vfs.js";
 import { podResources, milliCpu, memoryBytes } from "./quantity.js";
 
@@ -57,8 +57,11 @@ export async function advance(cluster, ms, { stepMs = 100 } = {}) {
 export function getStore(cluster) {
   let s = stores.get(cluster);
   if (!s) {
-    s = { configmaps: new Map(), secrets: new Map(), uid: 0, rv: 0 };
+    // ingresses: the objects; ingressController: set when the cluster was made with its
+    // controller (createSimulation({ ingress: true })), with the moment its class was created
+    s = { configmaps: new Map(), secrets: new Map(), ingresses: new Map(), ingressController: null, uid: 0, rv: 0 };
     stores.set(cluster, s);
+    bindIngresses(cluster.network, s.ingresses);
   }
   return s;
 }
@@ -92,7 +95,9 @@ export function installCompat(cluster) {
   if (network?.parseTargetPort) {
     const origPort = network.parseTargetPort.bind(network);
     network.parseTargetPort = (url, service) => {
-      if (!url.port && !service) return url.protocol === "https:" ? 443 : 80;
+      // …and a Service with several ports (traefik's 80 and 443) answered "connection refused"
+      // to an address without a port: Webernetes guesses the port only when there is one.
+      if (!url.port && (!service || (service.spec?.ports ?? []).length !== 1)) return url.protocol === "https:" ? 443 : 80;
       return origPort(url, service);
     };
   }
@@ -448,8 +453,62 @@ async function makeKubernetesService(cluster, api) {
 // compatibility layer installed, booted. With `paused: true` (default) time
 // only moves when you call `advance(ms)`, which makes tests and lessons
 // deterministic; pass `paused: false` for a cluster that runs in real time.
+// k3s ships its own ingress controller, traefik: a Deployment and a Service in kube-system and an
+// IngressClass marked as the default one. A cluster made with `ingress: true` has the same three
+// things; the pod routes by the Ingress objects (see TraefikImage in images.js).
+// Webernetes's network serves ClusterIP and NodePort Services only, so the Service is kept as a
+// NodePort one and shown as the LoadBalancer it is on k3s (resources.js, shownService).
+export const LB_ANNOTATION = "webernetes.ngrok.com/load-balancer";
+async function installIngressController(cluster, paused) {
+  const store = getStore(cluster);
+  const labels = { "app.kubernetes.io/instance": "traefik-kube-system", "app.kubernetes.io/name": "traefik" };
+  const meta = {
+    labels: { ...labels, "app.kubernetes.io/managed-by": "Helm", "helm.sh/chart": "traefik-34.2.1_up34.2.0" },
+    annotations: { "meta.helm.sh/release-name": "traefik", "meta.helm.sh/release-namespace": "kube-system" },
+  };
+  await cluster.api.appsv1.createNamespacedDeployment({
+    namespace: "kube-system",
+    body: {
+      apiVersion: "apps/v1",
+      kind: "Deployment",
+      metadata: { name: "traefik", namespace: "kube-system", ...structuredClone(meta) },
+      spec: {
+        replicas: 1,
+        selector: { matchLabels: { ...labels } },
+        template: {
+          metadata: { labels: { ...labels } },
+          spec: { containers: [{ name: "traefik", image: `${TRAEFIK_IMAGE}:${TRAEFIK_VERSION}`, ports: [{ name: "web", containerPort: 8000, protocol: "TCP" }, { name: "websecure", containerPort: 8443, protocol: "TCP" }] }] },
+        },
+      },
+    },
+  });
+  await cluster.api.corev1.createNamespacedService({
+    namespace: "kube-system",
+    body: {
+      apiVersion: "v1",
+      kind: "Service",
+      metadata: { name: "traefik", namespace: "kube-system", labels: { ...meta.labels }, annotations: { ...meta.annotations, [LB_ANNOTATION]: "true" } },
+      spec: {
+        type: "NodePort",
+        selector: { ...labels },
+        ports: [
+          { name: "web", port: 80, protocol: "TCP", targetPort: 8000 },
+          { name: "websecure", port: 443, protocol: "TCP", targetPort: 8443 },
+        ],
+        sessionAffinity: "None",
+        internalTrafficPolicy: "Cluster",
+        externalTrafficPolicy: "Cluster",
+        ipFamilies: ["IPv4"],
+        ipFamilyPolicy: "PreferDualStack",
+      },
+    },
+  });
+  store.ingressController = { className: INGRESS_CLASS, created: cluster.clock.nowMs() };
+  if (paused) await advance(cluster, 3000);
+}
+
 export async function createSimulation(options = {}) {
-  const { paused = true, images = [], files = {}, ...clusterOptions } = options;
+  const { paused = true, images = [], files = {}, ingress = false, ...clusterOptions } = options;
   const cluster = new Cluster({ seed: 1, ...clusterOptions });
   for (const image of [...courseImages(), ...images]) cluster.registerImage(image);
   installCompat(cluster);
@@ -475,6 +534,7 @@ export async function createSimulation(options = {}) {
     await cluster.init();
   }
   await createKubernetesService(cluster);
+  if (ingress) await installIngressController(cluster, paused);
   const fs = createMemoryFs(files);
   const { createKubectl } = await import("./kubectl.js");
   const kubectl = createKubectl(cluster, { fs });

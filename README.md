@@ -80,8 +80,9 @@ repeat from run to run), registers the course images, and returns:
 
 Options: `paused` (default `true`; pass `false` to let time run at wall-clock
 speed, as the browser demo does), `files` (initial contents of the virtual FS),
-`images` (extra Webernetes image classes), and any `Cluster` option such as `seed`
-or `nodes`.
+`images` (extra Webernetes image classes), `ingress` (default `false`; `true` starts
+the cluster with its ingress controller, see "Ingress" below), and any `Cluster`
+option such as `seed` or `nodes`.
 
 Commands that wait in real kubectl (`rollout status`, `delete`) advance the
 paused clock themselves, so `run("kubectl rollout status deployment/web")` returns
@@ -138,11 +139,11 @@ Prefix `kubectl` or `k` is optional. Every command takes `-n/--namespace`.
 
 | Command | Flags and forms |
 |---|---|
-| `get` | pods/po, deployments/deploy, replicasets/rs, services/svc, endpointslices, endpoints/ep, configmaps/cm, secrets, namespaces/ns, nodes/no, events/ev, `all`; several types at once (`get deploy,svc`), `TYPE/NAME`; `-A`, `-l`, `-o wide\|yaml\|json\|name`, `-o jsonpath='{.data.KEY}'` (fields, `[N]`, `[*]`, `[?(@.type=="Ready")]`, quoted text), `--field-selector` (events by `involvedObject.name`, `type`, `reason`; pods by `status.phase`, `spec.nodeName`; anything by `metadata.name`), `--show-labels`, `--no-headers`, `--sort-by`, `--ignore-not-found` |
-| `describe` | pod, deployment, replicaset, service, endpointslice, node with the real layout; other kinds with a generic one; `-l`, `-A` |
+| `get` | pods/po, deployments/deploy, replicasets/rs, services/svc, endpointslices, endpoints/ep, configmaps/cm, secrets, ingresses/ing, ingressclasses, namespaces/ns, nodes/no, events/ev, `all`; several types at once (`get deploy,svc`), `TYPE/NAME`; `-A`, `-l`, `-o wide\|yaml\|json\|name`, `-o jsonpath='{.data.KEY}'` (fields, `[N]`, `[*]`, `[?(@.type=="Ready")]`, quoted text), `--field-selector` (events by `involvedObject.name`, `type`, `reason`; pods by `status.phase`, `spec.nodeName`; anything by `metadata.name`), `--show-labels`, `--no-headers`, `--sort-by`, `--ignore-not-found` |
+| `describe` | pod, deployment, replicaset, service, endpointslice, ingress, ingressclass, node with the real layout; other kinds with a generic one; `-l`, `-A` |
 | `logs` | `POD`, `deploy/NAME`, `-c`, `-p/--previous`, `--tail`, `--timestamps` |
 | `apply` | `-f FILE`, `-f DIR` (with `-R`), multi-document YAML or JSON, `List`; `--dry-run=client`, `-o yaml\|json\|name`; created / configured / unchanged |
-| `create` | `-f FILE`; `deployment NAME --image --replicas --port`; `namespace`; `configmap NAME --from-literal --from-file --from-env-file`; `secret generic NAME --from-literal --from-file --from-env-file`; `--dry-run=client -o yaml` |
+| `create` | `-f FILE`; `deployment NAME --image --replicas --port`; `namespace`; `configmap NAME --from-literal --from-file --from-env-file`; `secret generic NAME --from-literal --from-file --from-env-file`; `ingress NAME --rule=host/path=service:port[,tls[=secret]] --class --default-backend --annotation` (its own flags only); `--dry-run=client -o yaml` |
 | `run` | `NAME --image`, `--restart`, `--port`, `--env`, `--labels`, `--command -- ...`, `--dry-run=client -o yaml` |
 | `scale` | `deployment/NAME --replicas`, `--current-replicas` |
 | `set image` | `deployment/NAME CONTAINER=IMAGE` |
@@ -156,7 +157,7 @@ Prefix `kubectl` or `k` is optional. Every command takes `-n/--namespace`.
 | `api-resources`, `version`, `help` | |
 
 Kinds you can apply: Pod, Deployment, ReplicaSet, Service, Namespace, ConfigMap,
-Secret. A ConfigMap or Secret can be used through `env[].valueFrom` and `envFrom`
+Secret, Ingress (see "Ingress" below for the controller). A ConfigMap or Secret can be used through `env[].valueFrom` and `envFrom`
 (with `prefix`); a missing one, or a missing key, shows up as
 `CreateContainerConfigError`, as on a real cluster, and the pod starts by itself
 once it exists. Every namespace holds the ConfigMap `kube-root-ca.crt`, as on a
@@ -215,7 +216,7 @@ OOM-killed.
 
 ## Not supported
 
-- Ingress, Job, CronJob, StatefulSet, DaemonSet, PersistentVolume(Claim), RBAC,
+- Job, CronJob, StatefulSet, DaemonSet, PersistentVolume(Claim), RBAC,
   CRDs. `apply` of one of these fails with the real
   `resource mapping not found ... ensure CRDs are installed first` error.
 - Helm, `kubectl kustomize`, `apply -k`.
@@ -587,6 +588,105 @@ Still different:
   captured; here that ReplicaSet takes the next revision number at once, as the controller's
   code does.
 
+### Ingress (0.1.8)
+
+Checked against k3s v1.34.1 with the ingress controller k3s ships, traefik 3.5.1, on 22 Dec 2026,
+in three runs. The first, 269 commands: the simulator had no Ingress at all and printed the same
+as the real cluster on 26 of them; now on 216. Of the 53 that still differ, 22 need an `httpd`
+image (not one of the course images), 12 are the cluster's own (kube-system's pods, `version`,
+`get nodes -o wide`, node events), and the rest are listed at the end of this section. The
+second, 150 commands, the lessons of the course as they are taught: 129 equal. The third, 105
+commands, asked one question the second had raised — which rule wins when two match — and how
+soon a change reaches the controller: 94 equal, and the 11 are the answer (below).
+
+```js
+const sim = await createSimulation({ ingress: true, nodes: 1 });
+```
+
+`ingress: true` gives the cluster what k3s starts by itself: the Deployment `traefik` and its
+Service in `kube-system` (ports 80 and 443, shown as the LoadBalancer it is on k3s, with the
+nodes' addresses as its external IP), and the IngressClass `traefik`, marked as the default
+class. Without the option the cluster is the one the earlier levels were captured on, started
+with traefik disabled: the kind is there and nobody serves it (no class is filled in, no address
+is written). That second case was not captured.
+
+- **The kind.** `apply`, `create -f`, `get` (`-o wide|yaml|json|name|jsonpath|custom-columns`),
+  `describe`, `delete`. The table is kubectl's: up to three hosts, then ` + 1 more...`; `*` for
+  no host; PORTS `80`, or `80, 443` with a `tls` section. `describe` lists the pods behind each
+  Service, `()` for a Service without a ready pod, and `(<error: services "x" not found>)`.
+  A port the Service does not have still lists the Service's pods, as the real one did.
+  An Ingress is not part of `get all`.
+- **The default class is filled in.** An Ingress written without `ingressClassName`, in a file
+  or by `create ingress`, comes back with `ingressClassName: traefik`.
+- **ADDRESS** is the node's address for an Ingress of traefik's class with at least one rule,
+  and is there in the first `get`. An Ingress of a class nobody serves keeps an empty status;
+  so does one with only a default backend.
+- **`kubectl create ingress`**, with the nine forms of the object it writes (`/*` is `Prefix`
+  of `/`, `/api*` is `Prefix` of `/api`, no star is `Exact`; `,tls=secret`; a port by name;
+  no host; several rules), kubectl's own refusals of a rule, and the API server's refusals in
+  kubectl's wrapping (`error: failed to create ingress: Ingress.networking.k8s.io "bad" is
+  invalid: …`). It takes its own flags only: `--rules` and `--image` are unknown flags.
+- **What the API server refuses in a file**, in its words: no `pathType`, a `pathType` it does
+  not know, a path that is not absolute, no backend, no port, a port by name and number at once,
+  a port out of range, a host with a scheme, a port or capitals, a host that is an IP address, a
+  Service name with capitals, neither `rules` nor `defaultBackend`, the v1beta1 fields
+  `serviceName` and `servicePort`, a port number written as a string, `port: 80`; and the three
+  API versions that no longer exist.
+- **Requests through the controller.** From a busybox pod, `wget --header 'Host: shop.example'
+  http://traefik.kube-system` (busybox's `--header` is new here) or the node's address. No rule
+  for the host and path: 404. The Service or its port is not there: 404 (traefik makes no route
+  for such a rule). No ready pod: 503. A host name is compared without its case and without a
+  port. `Exact` is the whole path with the query left out, and the path reaches the pod
+  unchanged: `/api` arrives as `/api`.
+- **Which rule wins when two match.** traefik writes a rule for every path — ``PathPrefix(`/api`)``
+  for a Prefix, ``Path(`/healthz`)`` for an Exact — and tries the longer rule first. So `/api`
+  comes before `/`; an Exact path of eight characters or more comes before the Prefix `/`
+  (`/healthz`: six fresh starts on the real cluster, six times the Exact Service); and a Prefix
+  `/api` comes before an Exact `/api`, which is not what the Ingress API says. The simulator
+  orders its routes by the same lengths.
+- **nginx's log** shows traefik's address as the client and the caller's in the last field
+  (`X-Forwarded-For`), the query string of the request, and the two errors of a file in the way
+  (`"…/api/index.html" is not found (20: Not a directory)`). A directory that does not exist is
+  a 404, not a 403: only `/` without its `index.html` is "forbidden".
+- `kubectl exec POD -- sh -c 'echo text > /usr/share/nginx/html/FILE'` writes the file (one
+  redirect; no pipes).
+- `kubectl -n NAMESPACE get …`: a namespace written before the command.
+- A flag without its value ends with `See 'kubectl … --help' for usage.`, as an unknown flag
+  does. `kubectl apply web.yaml`, the `-f` forgotten, is `error: Unexpected args: [web.yaml]`.
+  `kubectl scale` of a kind that cannot be scaled (an Ingress, a Pod, a Service) is the API
+  server's `Error from server (NotFound): the server could not find the requested resource`.
+
+Different from a real cluster, or not captured:
+
+- **A tie is a coin toss on a real traefik.** An Exact path of seven characters, `/status`,
+  writes a rule exactly as long as that of the Prefix `/`. With those two paths on one host the
+  real cluster sent `/status` to the Exact Service in the first run, to the Service of `/` in
+  the second, and in the third, after each of six fresh starts of the same Ingress: twice to the
+  Exact one, four times to the other. Here a tie always goes to the Exact path. Do not build on
+  it; give the Exact path eight characters or more, or make it a Prefix.
+- A real traefik takes up a change within a second or two: a request in the same second as
+  `create ingress` was still a 404, and one right after `delete ingress` was once still served.
+  Here a change counts at once.
+- `kubectl rollout restart` of a Deployment at 0 pods followed in the same moment by `kubectl
+  scale --replicas=1` leaves it at 0 pods here; with a few seconds between the two, or on a real
+  cluster, the pod starts. (Found by the second run; it is in Webernetes's deployment
+  controller, not looked into further.)
+- traefik's `Prefix` is a prefix of the text: `/apix` went to the Service of `/api`. The
+  Ingress API says a prefix is matched element by element; another controller would send
+  `/apix` elsewhere. The simulator follows the capture.
+- Two Ingresses with the same host and path: the real cluster served `shop` and not `twin`.
+  Here they are taken by namespace and name, which agrees with that one case.
+- One node in the capture. With several nodes k3s lists every node's address, and kubectl cuts
+  a list longer than 16 characters unless `-o wide`; that is coded and was not captured. The
+  course runs this level on one node.
+- traefik's Service prints `TargetPort: 8000/TCP` where k3s prints the port's name (`web/TCP`),
+  has no events, and its pod logs nothing (the real one logs every rule it cannot route).
+  kube-system has no `svclb-traefik` and no `helm-install` pods.
+- No TLS: a `tls` section changes PORTS and `describe` only; port 443 answers as port 80.
+- `wget -S` prints no headers, and `wget -O-` without `-q` prints its "Connecting to" line
+  after the page instead of before it.
+- `kubectl logs -l`, `kubectl create service`, `-o jsonpath='{range …}'` are not there.
+
 ### Compatibility layer
 
 Webernetes does not set a reason on terminated containers, has no ConfigMaps or
@@ -594,7 +694,8 @@ Secrets for env, and has no logs API. kubectl-sim fills those gaps from the
 outside (`src/sim.js`): it wraps each node's runtime to report `Error`,
 `Completed` or `OOMKilled`, wraps the kubelet's env builder to resolve ConfigMap
 and Secret references, records container output for `logs`, and gives an address
-without a port the port 80 (see the Probes level above). Three of these
+without a port the port 80 (see the Probes level above; since 0.1.8 for a Service with
+several ports too). Three of these
 touch non-public parts of Webernetes, which is why the version is pinned.
 `FEASIBILITY.md` has the full evidence and the scripts that produced it.
 

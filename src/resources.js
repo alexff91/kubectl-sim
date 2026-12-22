@@ -1,7 +1,7 @@
 // Resource types kubectl-sim knows, their names and aliases (as in
 // `kubectl api-resources`), and how to list/read/delete them.
 
-import { getStore } from "./sim.js";
+import { getStore, LB_ANNOTATION } from "./sim.js";
 import { rfc3339 } from "./duration.js";
 
 export function isNotFound(e) {
@@ -113,7 +113,7 @@ async function ensureRootCA(c) {
 function normalizeStored(c, kind, ns, body, prev) {
   const s = getStore(c);
   const obj = clone(body);
-  obj.apiVersion = "v1";
+  obj.apiVersion = kind === "Ingress" ? "networking.k8s.io/v1" : "v1";
   obj.kind = kind;
   obj.metadata = { ...obj.metadata, namespace: ns };
   obj.metadata.uid = prev?.metadata.uid ?? `sim-${kind.toLowerCase()}-${++s.uid}`;
@@ -128,6 +128,17 @@ function normalizeStored(c, kind, ns, body, prev) {
   }
   if (kind === "ConfigMap") {
     for (const [k, v] of Object.entries(obj.data ?? {})) obj.data[k] = String(v);
+  }
+  if (kind === "Ingress") {
+    delete obj.status;
+    obj.spec = obj.spec ?? {};
+    // the DefaultIngressClass admission step: an Ingress written without a class gets the class
+    // marked as default, if the cluster has one (k3s v1.34.1, 22 Dec 2026: `create ingress` and a
+    // file without ingressClassName both came back with ingressClassName: traefik)
+    if (obj.spec.ingressClassName === undefined && s.ingressController && !prev) obj.spec.ingressClassName = s.ingressController.className;
+    if (obj.spec.ingressClassName === undefined && prev?.spec?.ingressClassName !== undefined) obj.spec.ingressClassName = prev.spec.ingressClassName;
+    const same = prev && JSON.stringify(prev.spec) === JSON.stringify(obj.spec);
+    obj.metadata.generation = prev ? (prev.metadata.generation ?? 1) + (same ? 0 : 1) : 1;
   }
   return obj;
 }
@@ -401,13 +412,96 @@ export const TYPES = [
     namespaced: true,
     ...storeType("secrets", "Secret"),
   },
+  ingressType(),
+  {
+    // one class at most: the controller's own, there when the cluster was made with it. Read-only.
+    resource: "ingressclasses",
+    singular: "ingressclass",
+    short: [],
+    kind: "IngressClass",
+    apiVersion: "networking.k8s.io/v1",
+    group: "networking.k8s.io",
+    namespaced: false,
+    list: async (c) => ({ items: ingressClasses(c) }),
+    read: async (c, _ns, name) => {
+      const found = ingressClasses(c).find((x) => x.metadata.name === name);
+      if (!found) {
+        const e = new Error(`ingressclasses.networking.k8s.io "${name}" not found`);
+        e.name = "NotFound";
+        throw e;
+      }
+      return found;
+    },
+    del: async () => {
+      throw new Error("kubectl-sim: the IngressClass belongs to the cluster's own controller and is read-only here");
+    },
+  },
 ];
+
+function ingressClasses(c) {
+  const ctl = getStore(c).ingressController;
+  if (!ctl) return [];
+  return [
+    {
+      apiVersion: "networking.k8s.io/v1",
+      kind: "IngressClass",
+      metadata: {
+        annotations: { "ingressclass.kubernetes.io/is-default-class": "true", "meta.helm.sh/release-name": "traefik", "meta.helm.sh/release-namespace": "kube-system" },
+        creationTimestamp: rfc3339(ctl.created),
+        generation: 1,
+        labels: { "app.kubernetes.io/instance": "traefik-kube-system", "app.kubernetes.io/managed-by": "Helm", "app.kubernetes.io/name": "traefik", "helm.sh/chart": "traefik-34.2.1_up34.2.0" },
+        name: ctl.className,
+        resourceVersion: "1",
+        uid: "sim-ingressclass-1",
+      },
+      spec: { controller: "traefik.io/ingress-controller" },
+    },
+  ];
+}
+
+// The addresses a k3s cluster answers on: every node's own (its service load balancer listens on
+// each node). They are the EXTERNAL-IP of traefik's Service and the ADDRESS of an Ingress.
+async function nodeAddresses(c) {
+  const nodes = (await core(c).listNode({})).items ?? [];
+  return nodes.map((n) => (n.status?.addresses ?? []).find((a) => a.type === "InternalIP")?.address).filter(Boolean);
+}
+
+// An Ingress as the API server returns it: with the status its controller writes. traefik takes
+// an Ingress of its own class and copies the addresses of its Service into the status, at once
+// (ADDRESS was there in the `get` typed right after `create`). An Ingress of a class nobody
+// serves, and one with a default backend and no rule, keep an empty status (k3s v1.34.1, 22 Dec 2026).
+async function withIngressStatus(c, obj) {
+  const ctl = getStore(c).ingressController;
+  const served = ctl && obj.spec?.ingressClassName === ctl.className && (obj.spec?.rules ?? []).length > 0;
+  const ips = served ? await nodeAddresses(c) : [];
+  return { ...obj, status: { loadBalancer: ips.length ? { ingress: ips.map((ip) => ({ ip })) } : {} } };
+}
+
+function ingressType() {
+  const base = storeType("ingresses", "Ingress");
+  return {
+    resource: "ingresses",
+    singular: "ingress",
+    short: ["ing"],
+    kind: "Ingress",
+    apiVersion: "networking.k8s.io/v1",
+    group: "networking.k8s.io",
+    namespaced: true,
+    ...base,
+    list: async (c, ns) => ({ items: await Promise.all((await base.list(c, ns)).items.map((o) => withIngressStatus(c, o))) }),
+    read: async (c, ns, name) => withIngressStatus(c, await base.read(c, ns, name)),
+  };
+}
+
+// traefik's Service is a LoadBalancer one on k3s, with every node's address as its external IP.
+async function shownService(c, svc) {
+  if (svc?.metadata?.annotations?.[LB_ANNOTATION] === undefined) return svc;
+  const ips = await nodeAddresses(c);
+  return { ...svc, spec: { ...svc.spec, type: "LoadBalancer" }, status: { loadBalancer: { ingress: ips.map((ip) => ({ ip, ipMode: "VIP" })) } } };
+}
 
 // Kinds kubectl knows but this simulator does not, for honest errors.
 export const UNSUPPORTED = {
-  ingresses: "Ingress",
-  ingress: "Ingress",
-  ing: "Ingress",
   statefulsets: "StatefulSet",
   statefulset: "StatefulSet",
   sts: "StatefulSet",
@@ -452,8 +546,9 @@ export function qualifiedResource(t) {
 
 export async function listItems(cluster, t, ns) {
   const list = await t.list(cluster, ns);
-  const items = (list.items ?? []).map((o) => ({ ...o, apiVersion: o.apiVersion ?? t.apiVersion, kind: o.kind ?? t.kind }));
+  let items = (list.items ?? []).map((o) => ({ ...o, apiVersion: o.apiVersion ?? t.apiVersion, kind: o.kind ?? t.kind }));
   if (t.kind === "Pod") items.forEach(podRequests);
+  if (t.kind === "Service") items = await Promise.all(items.map((o) => shownService(cluster, o)));
   items.sort((a, b) => {
     const an = `${a.metadata?.namespace ?? ""}/${a.metadata?.name ?? ""}`;
     const bn = `${b.metadata?.namespace ?? ""}/${b.metadata?.name ?? ""}`;
@@ -463,7 +558,8 @@ export async function listItems(cluster, t, ns) {
 }
 
 export async function readItem(cluster, t, ns, name) {
-  const o = await t.read(cluster, ns, name);
+  let o = await t.read(cluster, ns, name);
   if (t.kind === "Pod") podRequests(o);
+  if (t.kind === "Service") o = await shownService(cluster, o);
   return { ...o, apiVersion: o.apiVersion ?? t.apiVersion, kind: o.kind ?? t.kind };
 }

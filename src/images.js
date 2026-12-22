@@ -199,6 +199,18 @@ async function shellBasics(image, ctx, argv) {
   if (argv[0] === "sh" && argv[1] === "-c" && argv[2] !== undefined) {
     const parts = image.splitShellWords(expandVars(argv[2], ctx.env));
     if (parts.length === 0) return 0;
+    // sh -c 'echo ok > /usr/share/nginx/html/status': one redirect into a file, nothing more
+    const to = parts.indexOf(">");
+    if (parts[0] === "echo" && to > 0 && to === parts.length - 2) {
+      const file = parts[to + 1];
+      const dir = file.slice(0, file.lastIndexOf("/"));
+      if (dir && dir !== NGINX_ROOT && dir !== "/tmp") {
+        ctx.writeStderr(`sh: can't create ${file}: nonexistent directory\n`);
+        return 1;
+      }
+      ctx.fs.write(file, parts.slice(1, to).join(" ") + "\n");
+      return 0;
+    }
     return await image.exec(ctx, parts);
   }
   return undefined;
@@ -242,9 +254,14 @@ export function nginxImage(version) {
         // what is on the container's disk decides: `rm index.html` and / is a directory nginx may
         // not list (403), `touch healthz` and /healthz answers 200 with nothing in it
         const file = path.endsWith("/") ? `${NGINX_ROOT}${path}index.html` : `${NGINX_ROOT}${path}`;
-        const found = ctx.fs.read(file);
+        // a file on the way ("/api" is a file, "/api/users" is asked for): 404, "Not a directory"
+        const parts = path.split("/").filter(Boolean);
+        const blocked = parts.slice(0, -1).some((_, n) => ctx.fs.read(`${NGINX_ROOT}/${parts.slice(0, n + 1).join("/")}`) !== undefined) || (path.endsWith("/") && parts.length > 0 && ctx.fs.read(`${NGINX_ROOT}/${parts.join("/")}`) !== undefined);
+        const found = blocked ? undefined : ctx.fs.read(file);
         const ok = found !== undefined;
-        const status = ok ? 200 : path.endsWith("/") ? 403 : 404;
+        // only the root is a directory here: "/" without its index.html may not be listed (403);
+        // "/status/" names a directory that does not exist (404)
+        const status = ok ? 200 : path === "/" ? 403 : 404;
         const body = ok ? found : (status === 403 ? NGINX_403 : NGINX_404).replace("RELEASE", release);
         // the kubelet names its own version: kube-probe/1.34 on the v1.34 cluster the course was
         // captured on (Webernetes says 1.36)
@@ -257,10 +274,19 @@ export function nginxImage(version) {
           // the kubelet always writes the port into Host ("10.42.0.4:80"); wget leaves out :80
           let host = req.host || req.header?.Host?.[0] || req.url?.host || "";
           if (probe && !/:\d+$/.test(host)) host += `:${req.url?.port || 80}`;
-          const what = status === 403 ? `directory index of "${NGINX_ROOT}${path}" is forbidden` : `open() "${NGINX_ROOT}${path}" failed (2: No such file or directory)`;
+          const errno = blocked ? "20: Not a directory" : "2: No such file or directory";
+          const what =
+            status === 403
+              ? `directory index of "${NGINX_ROOT}${path}" is forbidden`
+              : path.endsWith("/")
+                ? `"${NGINX_ROOT}${path}index.html" is not found (${errno})`
+                : `open() "${NGINX_ROOT}${path}" failed (${errno})`;
           ctx.writeStderr(`${nginxTime(nowMs(ctx))} [error] 30#30: *${requests} ${what}, client: ${peer}, server: localhost, request: "${req.method} ${path} HTTP/1.1", host: "${host}"\n`);
         }
-        ctx.writeStdout(`${peer} - - [${accessTime(nowMs(ctx))}] "${req.method} ${path} HTTP/1.1" ${status} ${body.length} "-" "${ua}" "-"\n`);
+        // the last field is $http_x_forwarded_for: "-" for a direct call, the caller's address when
+        // the request came through the ingress controller (peer is then the controller's pod)
+        const forwarded = req.header?.["X-Forwarded-For"]?.[0] ?? req.header?.["x-forwarded-for"]?.[0] ?? "-";
+        ctx.writeStdout(`${peer} - - [${accessTime(nowMs(ctx))}] "${req.method} ${path}${req.url?.search ?? ""} HTTP/1.1" ${status} ${body.length} "-" "${ua}" "${forwarded}"\n`);
         return { status, header: { "content-type": ["text/html"] }, body };
       });
       // The official image stops nginx with SIGQUIT (graceful) and nginx exits
@@ -364,10 +390,25 @@ export class StressImage extends BaseImage {
 const IPV4 = /^\d{1,3}(\.\d{1,3}){3}$/;
 
 function wgetArgs(argv) {
-  const o = { quiet: false, out: null, timeout: null, url: null, bad: null };
+  const o = { quiet: false, out: null, timeout: null, url: null, bad: null, headers: {} };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--") continue;
+    // --header 'Host: shop.example' (or --header='…'): one header line, sent as it is written
+    if (a === "--header" || a.startsWith("--header=")) {
+      const v = a === "--header" ? argv[++i] : a.slice("--header=".length);
+      if (v === undefined) {
+        o.bad = "wget: option '--header' requires an argument";
+        break;
+      }
+      const colon = v.indexOf(":");
+      if (colon > 0) o.headers[v.slice(0, colon).trim()] = v.slice(colon + 1).trim();
+      continue;
+    }
+    if (a.startsWith("--")) {
+      o.bad = `wget: unrecognized option '${a}'`;
+      break;
+    }
     if (!a.startsWith("-") || a === "-") {
       o.url ??= a;
       continue;
@@ -453,6 +494,11 @@ async function busyboxWget(ctx, argv) {
     return 1;
   };
   const services = (await ctx.api.corev1.listServiceForAllNamespaces()).items ?? [];
+  // k3s's service load balancer listens on every node for a LoadBalancer Service's own ports:
+  // http://<node address> reaches traefik as http://traefik.kube-system does
+  const lb = network?.nodeNamesByIp?.has?.(ip) ? services.find((s) => s.metadata?.annotations?.["webernetes.ngrok.com/load-balancer"] !== undefined && (s.spec?.ports ?? []).some((p) => p.port === port)) : undefined;
+  const shownIp = ip;
+  if (lb) ip = lb.spec.clusterIP;
   const svc = services.find((s) => s.spec?.clusterIP === ip);
   if (svc && !(svc.spec?.ports ?? []).some((p) => p.port === port)) {
     // nothing answers on a port the Service does not have: the packets are dropped
@@ -464,11 +510,11 @@ async function busyboxWget(ctx, argv) {
   }
   let res;
   try {
-    res = await ctx.fetch(`http://${ip}:${port}${u.pathname}${u.search}`, { headers: { Host: u.host, "User-Agent": "Wget" } });
+    res = await ctx.fetch(`http://${ip}:${port}${u.pathname}${u.search}`, { headers: { Host: u.host, "User-Agent": "Wget", ...o.headers } });
   } catch {
     return refused();
   }
-  if (!o.quiet) ctx.writeStderr(`Connecting to ${u.host} (${ip}:${port})\n`);
+  if (!o.quiet) ctx.writeStderr(`Connecting to ${u.host} (${shownIp}:${port})\n`);
   if (res.status < 200 || res.status >= 300) {
     const reason = { 404: "Not Found", 403: "Forbidden", 500: "Internal Server Error", 502: "Bad Gateway", 503: "Service Unavailable" }[res.status] ?? "";
     ctx.writeStderr(`wget: server returned error: HTTP/1.1 ${res.status} ${reason}\n`);
@@ -599,8 +645,120 @@ export class StressNgImage extends BaseImage {
   }
 }
 
+// ---------------------------------------------------------------------------------------------
+// The ingress controller of k3s: traefik. One pod in kube-system, listening on 8000 (the
+// Service's port 80). It reads the Ingress objects of its class and routes a request by its Host
+// header and its path, as measured on k3s v1.34.1 with traefik 3.5.1 (22 Dec 2026):
+//   no rule for this host and path                 404 (traefik's own)
+//   the Service is not there, or has no such port  404 (traefik makes no route for the rule)
+//   the Service has no ready pod                   503
+//   otherwise the request goes to a pod of the Service, path unchanged ("/api" stays "/api"),
+//   with X-Forwarded-For naming the caller; the pod sees traefik's address as its client.
+// Host names are compared without their case and without a port. `Prefix` is a plain prefix of the
+// path here ("/apix" went to the Service of "/api"), `Exact` the whole path, the query left out.
+// Of two rules that both match, the longer rule wins (see traefikRule below); two Ingresses with
+// the same host and path are taken by namespace and name — one case seen (shop before twin), not
+// a law. A real traefik takes up a change within a second or two; here it is at once.
+export const TRAEFIK_IMAGE = "rancher/mirrored-library-traefik";
+export const TRAEFIK_VERSION = "3.5.1";
+export const INGRESS_CLASS = "traefik";
+const ingressStores = new WeakMap(); // the cluster's network -> its Ingress objects
+export function bindIngresses(network, map) {
+  if (network) ingressStores.set(network, map);
+}
+
+// traefik orders its routes by the length of the rule it writes for each path, longest first:
+//   Host(`shop.example`) && PathPrefix(`/api`)      for a Prefix (and ImplementationSpecific) path
+//   Host(`shop.example`) && Path(`/healthz`)        for an Exact one
+// So on one host "/api" (18 characters of path rule) is tried before "/" (15), and an Exact path
+// of eight characters or more before the Prefix "/". An Exact path of seven — "/status" — writes a
+// rule exactly as long as that of the Prefix "/", and a real traefik then takes either: the same
+// two paths sent /status to the Exact Service in one run and to the Service of "/" in the next
+// (k3s v1.34.1 with traefik 3.5.1, 22 Dec 2026). Here a tie goes to the Exact path, which is what
+// the Ingress API asks for; nothing should be built on it.
+function traefikRule(host, path, exact) {
+  const parts = [];
+  if (host) parts.push(host.startsWith("*.") ? `HostRegexp(\`^[a-zA-Z0-9-]+\\.${host.slice(2).replaceAll(".", "\\.")}$\`)` : `Host(\`${host}\`)`);
+  parts.push(exact ? `Path(\`${path}\`)` : `PathPrefix(\`${path}\`)`);
+  return parts.join(" && ");
+}
+const routePriority = (host, path, exact) => traefikRule(host, path, exact).length;
+
+// -> the routes traefik would make, best first
+export function ingressRoutes(ingresses, services) {
+  const routes = [];
+  const usable = (ns, backend) => {
+    const svc = services.find((s) => s.metadata?.namespace === ns && s.metadata?.name === backend?.service?.name);
+    if (!svc) return undefined;
+    const want = backend.service.port ?? {};
+    const port = (svc.spec?.ports ?? []).find((p) => (want.name ? p.name === want.name : p.port === want.number));
+    return port ? { svc, port } : undefined;
+  };
+  for (const ing of ingresses) {
+    if (ing.spec?.ingressClassName !== INGRESS_CLASS) continue;
+    const ns = ing.metadata.namespace;
+    const key = `${ns}/${ing.metadata.name}`;
+    if (ing.spec.defaultBackend) {
+      const to = usable(ns, ing.spec.defaultBackend);
+      if (to) routes.push({ host: "", path: "/", exact: false, priority: -1, key, ...to });
+    }
+    for (const rule of ing.spec.rules ?? []) {
+      for (const p of rule.http?.paths ?? []) {
+        const to = usable(ns, p.backend);
+        if (!to) continue;
+        const exact = p.pathType === "Exact";
+        const path = p.path || "/";
+        routes.push({ host: (rule.host ?? "").toLowerCase(), path, exact, priority: routePriority(rule.host ?? "", path, exact), key, ...to });
+      }
+    }
+  }
+  return routes.sort((a, b) => b.priority - a.priority || Number(b.exact) - Number(a.exact) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+}
+
+export function matchIngressRoute(routes, hostHeader, path) {
+  const host = String(hostHeader ?? "").toLowerCase().replace(/:\d+$/, "");
+  return routes.find((r) => {
+    if (r.host) {
+      if (r.host.startsWith("*.")) {
+        const tail = r.host.slice(1);
+        if (!host.endsWith(tail) || host.slice(0, -tail.length).includes(".") || host.length === tail.length) return false;
+      } else if (r.host !== host) return false;
+    }
+    return r.exact ? path === r.path : path.startsWith(r.path);
+  });
+}
+
+export class TraefikImage extends BaseImage {
+  static imageName = TRAEFIK_IMAGE;
+  static imageVersion = TRAEFIK_VERSION;
+
+  async exec(ctx) {
+    const answer = (status, text) => ({ status, header: { "content-type": ["text/plain; charset=utf-8"] }, body: text });
+    ctx.listenHttp(8000, async (_c, req) => {
+      const hostHeader = req.host || req.header?.Host?.[0] || req.header?.host?.[0] || "";
+      const path = req.url?.pathname ?? "/";
+      const ingresses = [...(ingressStores.get(ctx.runtime?.network)?.values() ?? [])];
+      const services = (await ctx.api.corev1.listServiceForAllNamespaces()).items ?? [];
+      const route = matchIngressRoute(ingressRoutes(ingresses, services), hostHeader, path);
+      if (!route) return answer(404, "404 page not found\n");
+      const client = callerOf(ctx, req) ?? "";
+      const agent = req.header?.["User-Agent"]?.[0] ?? req.header?.["user-agent"]?.[0] ?? "";
+      try {
+        const res = await ctx.fetch(`http://${route.svc.spec.clusterIP}:${route.port.port}${path}${req.url?.search ?? ""}`, {
+          headers: { Host: hostHeader, "User-Agent": agent, "X-Forwarded-For": client, "X-Forwarded-Host": hostHeader, "X-Forwarded-Proto": "http" },
+        });
+        return { status: res.status, header: res.header ?? { "content-type": ["text/html"] }, body: res.body ?? "" };
+      } catch {
+        // no pod of the Service is ready
+        return answer(503, "no available server\n");
+      }
+    });
+    return await ctx.waitUntilKilled();
+  }
+}
+
 export const NGINX_VERSIONS = ["1.25", "1.26", "1.27"];
 
 export function courseImages() {
-  return [...NGINX_VERSIONS.map(nginxImage), StressImage, StressNgImage, BusyBox];
+  return [...NGINX_VERSIONS.map(nginxImage), StressImage, StressNgImage, BusyBox, TraefikImage];
 }
