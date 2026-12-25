@@ -155,6 +155,7 @@ Prefix `kubectl` or `k` is optional. Every command takes `-n/--namespace`.
 | `annotate` | `TYPE NAME key=value … key-`, `TYPE/NAME`, `--overwrite`; pods, deployments, replicasets and services |
 | `exec` | `POD -- COMMAND ...`, `deploy/NAME -- COMMAND ...`, `-c`; non-interactive only |
 | `api-resources`, `version`, `help` | |
+| `helm` | `template`, `install`, `upgrade` (`--install`, `--reuse-values`), `rollback`, `uninstall`, `list` (`-A`, `--failed`), `history` (`--max`), `status`, `get values` (`--all`), `get manifest`, `show values`, `show chart`, `lint`, `version`; `--set a.b=c,d=e`, `-f FILE`, `-n`, `--wait --timeout`. See "Helm basics" below |
 
 Kinds you can apply: Pod, Deployment, ReplicaSet, Service, Namespace, ConfigMap,
 Secret, Ingress (see "Ingress" below for the controller). A ConfigMap or Secret can be used through `env[].valueFrom` and `envFrom`
@@ -219,7 +220,7 @@ OOM-killed.
 - Job, CronJob, StatefulSet, DaemonSet, PersistentVolume(Claim), RBAC,
   CRDs. `apply` of one of these fails with the real
   `resource mapping not found ... ensure CRDs are installed first` error.
-- Helm, `kubectl kustomize`, `apply -k`.
+- Helm beyond a first chart (see "Helm basics" below), `kubectl kustomize`, `apply -k`.
 - `-w/--watch` and `logs -f`: there is no stream to follow; they fail with a
   message saying to run the command again.
 - Interactive `exec -it` / `run -it`, `port-forward`, `attach`, `cp`,
@@ -686,6 +687,51 @@ Different from a real cluster, or not captured:
 - `wget -S` prints no headers, and `wget -O-` without `-q` prints its "Connecting to" line
   after the page instead of before it.
 - `kubectl logs -l`, `kubectl create service`, `-o jsonpath='{range …}'` are not there.
+
+### Helm basics (0.1.9)
+`helm` runs on the same cluster and the same files as kubectl: a line starting with `helm`
+(`sim.run("helm install shop ./shop")`). Checked against helm v4.3.3 with k3s v1.34.1 on 25 Dec
+2026, in two runs: a first chart of four files, every command a first lesson needs (116 steps),
+then the answers the lessons guessed (68 steps). The first working version of this helm printed
+the same as the real cluster on 54 of the first run's 104 commands; after the fixes, 98 of 104,
+and 55 of the second run's 59.
+The answers are pinned in `test/capture-k3s-l9.real.js`.
+- **Templates** are a part of Go's text/template (`src/gotemplate.js`): text and actions,
+  `{{-` and `-}}`, comments, fields (`.Values.a.b`, `.Release.Name`, `.Release.Namespace`,
+  `.Chart.Name`, `.Chart.Version`, `.Chart.AppVersion`), literals, pipelines, parentheses,
+  `if`/`else if`/`else`, `with`, and the functions `quote`, `squote`, `default`, `upper`,
+  `lower`, `trim`, `toString`, `not`, `and`, `or`, `eq`, `ne`. A missing value prints nothing;
+  a value from values.yaml is a float64 and prints as Go prints one (`1e+06`); a value given
+  with `--set` is an int64 unless it starts with 0 (`007` stays a string). A missing brace is
+  the real parse error, with file and line. Not there: `range`, `define`, `include`,
+  `template`, variables, `toYaml`, `nindent`, `required`, `tpl`.
+- **Releases** are Secrets, as Helm keeps them: `sh.helm.release.v1.NAME.vN`, type
+  `helm.sh/release.v1`, with the labels `modifiedAt`, `name`, `owner`, `status`, `version`.
+  The data is the simulator's own JSON, not Helm's gzip. Helm labels each object
+  `app.kubernetes.io/managed-by: Helm` and annotates it with the release's name and namespace.
+- **Values**: an upgrade takes only the values given to it; `--reuse-values` starts from the
+  last revision's. `helm get values` prints `null` when none were given.
+- **Server-side apply.** Helm 4 applies server-side. After `kubectl scale`, kubectl owns
+  `.spec.replicas`: an upgrade or rollback that sets another number fails with the real
+  conflict message and leaves a failed revision; the same number goes through. Only `scale`
+  is followed; `kubectl set image` and `edit` do not take ownership here.
+- **Type errors** the API server's server-side apply reports are there for two cases, the ones
+  captured: `replicas` that is not a number, and an env `value` that is a boolean (an unquoted
+  `true` or `yes`).
+- **`--wait`** waits on the cluster's clock until every Deployment of the release is available,
+  and fails with the real two-line message after `--timeout`.
+- `helm list` shows failed releases with the rest, as Helm 4 does; `-a` and `--all` are refused,
+  as they are there.
+- Times: the cluster's clock counts milliseconds, so the last six of the nine digits of
+  `helm list`'s UPDATED are made up (the same for the same moment).
+- Known differences: Helm 4 prints the groups under `status`'s RESOURCES in the order of a Go
+  map, which changes between runs; here it is always Deployment, its pods, then the rest. A
+  description over two lines is cut the way the one captured case was. Not captured, written
+  from Helm's source: the message for a chart folder without Chart.yaml, an upgrade whose chart
+  path does not exist, and a rollback that fails.
+- Not there: repositories, `helm create`, `package`, `pull`, dependencies, hooks, `helm test`,
+  NOTES.txt, `--dry-run`, `--generate-name`, `--atomic`, `--create-namespace`, `--set-string`,
+  `--set` lists (`{a,b}`), values.schema.json.
 
 ### Compatibility layer
 

@@ -29,8 +29,9 @@ import { createMemoryFs } from "./vfs.js";
 import { validate, unknownFields, decodeError, resourceWarnings } from "./validate.js";
 import { quantityError } from "./quantity.js";
 import { applyDefaults } from "./defaults.js";
+import { runHelm } from "./helm.js";
 
-export const VERSION = "0.1.8";
+export const VERSION = "0.1.9";
 const LAST_APPLIED = "kubectl.kubernetes.io/last-applied-configuration";
 const REVISION = "deployment.kubernetes.io/revision";
 const CHANGE_CAUSE = "kubernetes.io/change-cause";
@@ -87,6 +88,13 @@ export function createKubectl(cluster, options = {}) {
     };
     try {
       let args = Array.isArray(line) ? [...line] : tokenize(String(line));
+      if (args[0] === "helm") {
+        // helm on the same cluster and files (src/helm.js); it reads and changes objects the way
+        // kubectl's own commands do
+        const code = await runHelm(state, args.slice(1), io, { run, prepared, validate, applyObject, updateWithRetry, letControllersReact });
+        out.code = code;
+        return out;
+      }
       if (args[0] === "kubectl" || args[0] === "k") args = args.slice(1);
       if (args.length === 0) {
         io.out(HELP);
@@ -1562,6 +1570,8 @@ async function cmdScale(state, args, io) {
     }
     obj.spec.replicas = flags.replicas;
   });
+  // from now on kubectl owns .spec.replicas: a chart that sets another number conflicts (src/helm.js)
+  (state.scaled ??= new Set()).add(`${namespace}/${name}`);
   io.out(`${kindString(t)}/${name} scaled\n`);
   await letControllersReact();
   return 0;
