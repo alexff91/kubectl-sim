@@ -159,6 +159,34 @@ export function installCompat(cluster) {
     };
 
     const kubelet = server.kubelet;
+    // An HTTP probe that cannot connect: Go's client puts the request first,
+    // `Get "http://10.42.0.9:8080/": dial tcp 10.42.0.9:8080: connect: connection refused`
+    // (k3s v1.34.1, 26 Dec 2026). Webernetes gives only the part after the colon.
+    const http = kubelet.probeManager?.prober?.http;
+    if (http?.probe && !http.__getPrefix) {
+      http.__getPrefix = true;
+      const origProbe = http.probe.bind(http);
+      http.probe = async (origin, req, timeoutMs) => {
+        const r = await origProbe(origin, req, timeoutMs);
+        if (r?.[0] === "failure" && /^dial tcp /.test(String(r[1])) && req?.url) {
+          const u = String(req.url.href ?? req.url);
+          return [r[0], `Get "${u}": ${r[1]}`, ...r.slice(2)];
+        }
+        return r;
+      };
+    }
+    // The back-off in a waiting container's message is a Go duration, "back-off 40s restarting
+    // failed container=api …" (k3s v1.34.1, 26 Dec 2026); Webernetes writes milliseconds.
+    const crm = kubelet.containerRuntime;
+    if (crm?.doBackOff && !crm.__goBackoff) {
+      crm.__goBackoff = true;
+      const origBackOff = crm.doBackOff.bind(crm);
+      crm.doBackOff = async (...args) => {
+        const r = await origBackOff(...args);
+        if (typeof r?.[1] === "string") r[1] = r[1].replace(/^back-off (\d+)ms /, (_, ms) => `back-off ${goDuration(Number(ms))} `);
+        return r;
+      };
+    }
     const origEnv = kubelet.makeEnvironmentVariables.bind(kubelet);
     kubelet.makeEnvironmentVariables = async (ctx, pod, container, ...rest) => {
       const [envs, err] = await origEnv(ctx, pod, container, ...rest);
@@ -546,4 +574,12 @@ export async function createSimulation(options = {}) {
     advance: (ms, opts) => advance(cluster, ms, opts),
     close: () => cluster.close(),
   };
+}
+
+// 40000 -> "40s", 80000 -> "1m20s", 300000 -> "5m0s": Go's time.Duration.String for whole seconds
+function goDuration(ms) {
+  const sec = Math.round(ms / 1000);
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60), s = sec % 60;
+  return m < 60 ? `${m}m${s}s` : `${Math.floor(m / 60)}h${m % 60}m${s}s`;
 }

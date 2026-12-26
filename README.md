@@ -142,6 +142,7 @@ Prefix `kubectl` or `k` is optional. Every command takes `-n/--namespace`.
 | `get` | pods/po, deployments/deploy, replicasets/rs, services/svc, endpointslices, endpoints/ep, configmaps/cm, secrets, ingresses/ing, ingressclasses, namespaces/ns, nodes/no, events/ev, `all`; several types at once (`get deploy,svc`), `TYPE/NAME`; `-A`, `-l`, `-o wide\|yaml\|json\|name`, `-o jsonpath='{.data.KEY}'` (fields, `[N]`, `[*]`, `[?(@.type=="Ready")]`, quoted text), `--field-selector` (events by `involvedObject.name`, `type`, `reason`; pods by `status.phase`, `spec.nodeName`; anything by `metadata.name`), `--show-labels`, `--no-headers`, `--sort-by`, `--ignore-not-found` |
 | `describe` | pod, deployment, replicaset, service, endpointslice, ingress, ingressclass, node with the real layout; other kinds with a generic one; `-l`, `-A` |
 | `logs` | `POD`, `deploy/NAME`, `-c`, `-p/--previous`, `--tail`, `--timestamps` |
+| `events` | `--for KIND/NAME`, `--types=Normal,Warning`, `-A`, `-n`, `--no-headers` |
 | `apply` | `-f FILE`, `-f DIR` (with `-R`), multi-document YAML or JSON, `List`; `--dry-run=client`, `-o yaml\|json\|name`; created / configured / unchanged |
 | `create` | `-f FILE`; `deployment NAME --image --replicas --port`; `namespace`; `configmap NAME --from-literal --from-file --from-env-file`; `secret generic NAME --from-literal --from-file --from-env-file`; `ingress NAME --rule=host/path=service:port[,tls[=secret]] --class --default-backend --annotation` (its own flags only); `--dry-run=client -o yaml` |
 | `run` | `NAME --image`, `--restart`, `--port`, `--env`, `--labels`, `--command -- ...`, `--dry-run=client -o yaml` |
@@ -361,7 +362,7 @@ gone; the rest of a shorthand cluster in `unknown shorthand flag: 'O' in -O-`; n
   the pod addresses without a port.
 - `kubectl create service …` and `kubectl run --rm -i` are not there. Inside a busybox pod
   there is no `nslookup` and no `/etc/resolv.conf`; `env` prints the Service variables in
-  another order and without `PATH`, `HOSTNAME` and `HOME`; `sh -c` does not do pipes.
+  another order and without `PATH`, `HOSTNAME` and `HOME`; `sh -c` runs a list of simple commands joined by `;`, `&&` and `||`, with `exit N`, but no pipes.
 - `wget -T 3` to a port the Service does not have answers `download timed out` at once, not
   after three seconds; without `-T` it answers `Connection timed out` at once (134 s on k3s).
 
@@ -732,6 +733,29 @@ The answers are pinned in `test/capture-k3s-l9.real.js`.
 - Not there: repositories, `helm create`, `package`, `pull`, dependencies, hooks, `helm test`,
   NOTES.txt, `--dry-run`, `--generate-name`, `--atomic`, `--create-namespace`, `--set-string`,
   `--set` lists (`{a,b}`), values.schema.json.
+
+### CrashLoopBackOff and OOMKilled (0.1.10)
+Checked against k3s v1.34.1 on 26 Dec 2026: one run of 114 steps (93 commands) for the final level
+of a Kubernetes course: a program that exits 1, one that exits 0 under `restartPolicy: Always`, a
+memory kill, one-off pods with `--restart=Never`, events, and a rollout stuck on a crashing version.
+`test/capture-k3s-l10.test.js` replays it; 61 answers are the same, 32 differ for the reasons listed
+in its KNOWN table. Fixed in this version, each found by that run:
+- `sh -c 'echo starting; echo DATABASE_URL is not set; exit 1'`: the line was echoed whole and the
+  container ended 0, Completed. Command lists (`;`, `&&`, `||`) and `exit N` now run, so it ends
+  Error, exit code 1, and its two lines are the log under `--previous`.
+- An HTTP probe that cannot connect reads `Get "http://10.42.0.9:8080/": dial tcp …: connect:
+  connection refused`, as Go's client writes it (the `Get "…":` part was missing).
+- A waiting container's message says `back-off 40s restarting failed container=…`, not `40000ms`.
+- `kubectl apply` of a file already applied compares it with the live pod template too: after a
+  `rollout undo` the same file is `configured` and rolls out again (it was `unchanged`).
+- `kubectl events` was not there.
+- An unknown command no longer prints an empty "Did you mean this?".
+
+Still different: after a kill by a liveness probe the simulator writes a BackOff event; in the
+captured run the real kubelet restarted nginx without one. A real node also lists its own events.
+A real scheduler's Scheduled event has no lastTimestamp, so `--sort-by=.lastTimestamp` puts those
+first. `kubectl logs -l SELECTOR` is not there. The real runtime had already dropped the log of the
+OOM-killed container (`unable to retrieve container logs`); here stress-ng's first lines remain.
 
 ### Compatibility layer
 

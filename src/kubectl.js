@@ -6,7 +6,7 @@
 
 import { tokenize, parseFlags, UsageError } from "./argv.js";
 import { kubectlTable } from "./tabwriter.js";
-import { rfc3339 } from "./duration.js";
+import { rfc3339, since } from "./duration.js";
 import * as yaml from "./yaml.js";
 import { parseSelector, matchesSelector, formatLabels } from "./selectors.js";
 import {
@@ -31,7 +31,7 @@ import { quantityError } from "./quantity.js";
 import { applyDefaults } from "./defaults.js";
 import { runHelm } from "./helm.js";
 
-export const VERSION = "0.1.9";
+export const VERSION = "0.1.10";
 const LAST_APPLIED = "kubectl.kubernetes.io/last-applied-configuration";
 const REVISION = "deployment.kubernetes.io/revision";
 const CHANGE_CAUSE = "kubernetes.io/change-cause";
@@ -106,7 +106,11 @@ export function createKubectl(cluster, options = {}) {
       if (/^(-n|--namespace)=/.test(args[0] ?? "") && args.length > 1) args = [args[1], args[0], ...args.slice(2)];
       const [cmd, ...rest] = args;
       const handler = COMMANDS[cmd];
-      if (!handler) throw new CmdError(`unknown command "${cmd}" for "kubectl"\n\nDid you mean this?\n${suggest(cmd)}`);
+      if (!handler) {
+        // no "Did you mean this?" when nothing is close: kubectl prints the block only with a name in it
+        const near = suggest(cmd);
+        throw new CmdError(`unknown command "${cmd}" for "kubectl"` + (near ? `\n\nDid you mean this?\n${near}` : ""));
+      }
       const code = await handler(state, rest, io);
       if (typeof code === "number") out.code = code;
     } catch (e) {
@@ -968,6 +972,24 @@ async function applyObject(state, t, namespace, desired) {
     return;
   }
   await state.cluster.apply([desired]);
+  // Webernetes's apply diffs the file against the last-applied annotation only, so after a
+  // `rollout undo` the same file changed nothing. A real apply also compares with the live
+  // template and writes the file's containers back (k3s v1.34.1, 26 Dec 2026).
+  if (desired.spec?.template?.spec?.containers) {
+    const live = await t.read(state.cluster, namespace, desired.metadata.name).catch(() => null);
+    if (live && !templateMatchesLive(desired, live)) {
+      await updateWithRetry(state, t, namespace, desired.metadata.name, (obj) => {
+        const cs = obj.spec?.template?.spec?.containers ?? [];
+        desired.spec.template.spec.containers.forEach((want, i) => {
+          if (!cs[i]) return;
+          for (const k of ["image", "command", "args", "env"]) {
+            if (want[k] === undefined) delete cs[i][k];
+            else cs[i][k] = structuredClone(want[k]);
+          }
+        });
+      });
+    }
+  }
   // `type: Recreate` over a deployment that had rollingUpdate figures (written, or filled in by
   // the API server): kubectl's patch drops them, and the stored strategy is {"type":"Recreate"}
   // (k3s v1.34.1, 21 Dec 2026). Webernetes's merge keeps what the file does not name.
@@ -1050,6 +1072,11 @@ async function applyOrCreateFiles(state, flags, io, mode) {
           `Warning: resource ${t.resource}/${name} is missing the kubectl.kubernetes.io/last-applied-configuration annotation which is required by kubectl apply. kubectl apply should only be used on resources created declaratively by either kubectl create --save-config or kubectl apply. The missing annotation will be patched automatically.\n`,
         );
       }
+      // A three-way merge also looks at the live object: after `rollout undo` the live template is
+      // the old one while the annotation still holds the file, so applying the same file again is
+      // "configured" and rolls it out once more (k3s v1.34.1, 26 Dec 2026). Here: the containers'
+      // image, command, args and env of a workload's pod template.
+      if (same && !templateMatchesLive(desired, existing)) same = false;
       // stringData is never stored, so a Secret written with it always differs from the live one
       if (t.kind === "Secret" && Object.keys(desired.stringData ?? {}).length) same = false;
       verb = same ? "unchanged" : "configured";
@@ -2240,6 +2267,7 @@ const COMMANDS = {
   get: cmdGet,
   describe: cmdDescribe,
   logs: cmdLogs,
+  events: cmdEvents,
   apply: cmdApply,
   create: cmdCreate,
   run: cmdRun,
@@ -2257,3 +2285,57 @@ const COMMANDS = {
 };
 
 export const SUPPORTED_COMMANDS = Object.keys(COMMANDS);
+
+// kubectl events [--for KIND/NAME] [--types=Normal,Warning] [-A]: the events of a namespace, oldest
+// first by when each was last seen; the kind as the API writes it (Pod/web), and a repeated event
+// as "40s (x3 over 60s)" (kubectl v1.34.1 on k3s, 26 Dec 2026).
+async function cmdEvents(state, args, io) {
+  const { flags, positional } = parseFlags(
+    args,
+    { ...NS_FLAGS, "all-namespaces": { short: "A", type: "bool" }, for: { type: "string" }, types: { type: "string" }, "no-headers": { type: "bool" } },
+    "kubectl events",
+  );
+  if (positional.length) throw new UsageError(`unknown command "${positional[0]}" for "kubectl events"`);
+  const allNs = Boolean(flags["all-namespaces"]);
+  const namespace = ns(state, flags);
+  const t = findType("events");
+  let list = aggregateEvents(await listItems(state.cluster, t, allNs ? undefined : namespace));
+  if (flags.for) {
+    const m = /^([^/]+)\/(.+)$/.exec(flags.for);
+    if (!m) throw new CmdError(`--for must be in resource/name form`);
+    const ft = findType(m[1]);
+    if (!ft) throw new CmdError(`the server doesn't have a resource type "${m[1]}"`);
+    list = list.filter((e) => e.involvedObject?.kind === ft.kind && e.involvedObject?.name === m[2]);
+  }
+  if (flags.types) {
+    const want = flags.types.split(",").map((x) => x.trim()).filter(Boolean);
+    for (const w of want) if (!/^(normal|warning)$/i.test(w)) throw new CmdError(`valid --types are Normal or Warning`);
+    const lower = want.map((w) => w.toLowerCase());
+    list = list.filter((e) => lower.includes(String(e.type ?? "").toLowerCase()));
+  }
+  if (!list.length) {
+    io.err(allNs ? "No events found.\n" : `No events found in ${namespace} namespace.\n`);
+    return 0;
+  }
+  const at = (e) => Date.parse(e.lastTimestamp ?? e.firstTimestamp ?? e.eventTime ?? 0);
+  list = [...list].sort((a, b) => Math.floor(at(a) / 1000) - Math.floor(at(b) / 1000));
+  const nowMs = now(state);
+  const rows = flags["no-headers"] ? [] : [[...(allNs ? ["NAMESPACE"] : []), "LAST SEEN", "TYPE", "REASON", "OBJECT", "MESSAGE"]];
+  for (const e of list) {
+    const io2 = e.involvedObject ?? {};
+    const last = since(e.lastTimestamp ?? e.firstTimestamp, nowMs);
+    const seen = (e.count || 1) > 1 ? `${last} (x${e.count} over ${since(e.firstTimestamp, nowMs)})` : last;
+    rows.push([...(allNs ? [io2.namespace ?? e.metadata?.namespace ?? ""] : []), seen, e.type ?? "", e.reason ?? "", `${io2.kind ?? ""}/${io2.name ?? ""}`, String(e.message ?? "").trim()]);
+  }
+  io.out(kubectlTable(rows));
+  return 0;
+}
+
+function templateMatchesLive(desired, live) {
+  const want = desired?.spec?.template?.spec?.containers;
+  const have = live?.spec?.template?.spec?.containers;
+  if (!Array.isArray(want) || !Array.isArray(have)) return true;
+  const pick = (c) => JSON.stringify([c?.name, c?.image, c?.command ?? null, c?.args ?? null, (c?.env ?? []).map((e) => [e.name, e.value ?? null])]);
+  if (want.length !== have.length) return false;
+  return want.every((c, i) => pick(c) === pick(have[i]));
+}

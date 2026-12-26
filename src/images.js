@@ -197,8 +197,56 @@ async function shellBasics(image, ctx, argv) {
     return 0;
   }
   if (argv[0] === "sh" && argv[1] === "-c" && argv[2] !== undefined) {
-    const parts = image.splitShellWords(expandVars(argv[2], ctx.env));
+    const script = expandVars(argv[2], ctx.env);
+    const list = splitShellList(script);
+    if (list.length > 1 || list[0]?.op !== undefined || /^\s*exit\b/.test(script)) return await runShellList(image, ctx, list);
+    return await simpleCommand(image, ctx, image.splitShellWords(script));
+  }
+  return undefined;
+}
+
+// A command list as a container's program writes it: `echo starting; echo DATABASE_URL is not set;
+// exit 1`, `a && b`, `a || b`. Each part is one simple command; `exit N` ends the shell with N, and
+// a list without `exit` ends with its last command's code, as sh does. (Before 0.1.10 the whole text
+// after the first word was echoed and the container ended 0, Completed, where a real one ends 1, Error.)
+function splitShellList(text) {
+  const out = [];
+  let cur = "", q = null, prevOp;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) { if (c === q) q = null; cur += c; continue; }
+    if (c === "'" || c === '"') { q = c; cur += c; continue; }
+    const two = text.slice(i, i + 2);
+    if (c === ";" || two === "&&" || two === "||") {
+      out.push({ text: cur, op: prevOp }); cur = ""; prevOp = c === ";" ? ";" : two;
+      if (c !== ";") i++;
+      continue;
+    }
+    cur += c;
+  }
+  out.push({ text: cur, op: prevOp });
+  return out.filter((p) => p.text.trim() || p.op === undefined);
+}
+
+async function runShellList(image, ctx, list) {
+  let code = 0;
+  for (const { text, op } of list) {
+    if (op === "&&" && code !== 0) continue;
+    if (op === "||" && code === 0) continue;
+    const parts = image.splitShellWords(text);
+    if (parts[0] === "exit") return parts[1] === undefined ? code : Number(parts[1]) & 255;
+    code = await simpleCommand(image, ctx, parts);
+  }
+  return code;
+}
+
+async function simpleCommand(image, ctx, parts) {
     if (parts.length === 0) return 0;
+    // echo … >&2: the same line on stderr (the container's log has both)
+    if (parts[0] === "echo" && (parts.at(-1) === ">&2" || parts.at(-1) === "1>&2")) {
+      ctx.writeStderr(parts.slice(1, -1).join(" ") + "\n");
+      return 0;
+    }
     // sh -c 'echo ok > /usr/share/nginx/html/status': one redirect into a file, nothing more
     const to = parts.indexOf(">");
     if (parts[0] === "echo" && to > 0 && to === parts.length - 2) {
@@ -212,8 +260,6 @@ async function shellBasics(image, ctx, argv) {
       return 0;
     }
     return await image.exec(ctx, parts);
-  }
-  return undefined;
 }
 
 export function nginxImage(version) {
